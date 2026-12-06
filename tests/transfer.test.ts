@@ -149,6 +149,36 @@ test.if(nativeFiles)("错误范围、截断与地址持续过期均有界失败�
 const segmentedContent = (seed: number) => Buffer.from(Uint8Array.from({ length: 2 * Number(CHUNK_SIZE) + 4099 }, (_, index) => (index * seed + 13) % 251));
 const fastClock = () => performance.now() * 50;
 
+test.if(nativeFiles)("顺序路径：下载节点返回 503 时退避后继续，各段沿用同一个地址；持续不可用时上报 server_unavailable", async () => {
+  // 元数据每次给出不同的地址，模拟每次指向另一个下载节点。
+  const rotating = (f: Awaited<ReturnType<typeof fixture>>, state: { issued: number }) => async () => ({ ...await f.metadata(),
+    raw: { links: { "application/octet-stream": { url: `https://example.mypikpak.net/synthetic?n=${++state.issued}` } } } });
+  const f = await fixture(segmentedContent(17)), state = { issued: 0 }, urls: string[] = [];
+  try {
+    let requests = 0;
+    await download(f.store, "account", f.file, f.copy, f.workspace, rotating(f, state), new AbortController().signal, undefined, async (url, init) => {
+      urls.push(url);
+      // 第 2、3、4 个请求被拒绝：发生在第一段完成之后，旧代码会把它当作 Range 异常。
+      return ++requests >= 2 && requests <= 4 ? new Response(null, { status: 503 }) : rangeTransport(f.content)(url, init);
+    }, { now: fastClock });
+    expect(f.store.file("account", f.file.id).state).toBe("completed"); expect(f.store.file("account", f.file.id).retries).toBe(0n);
+    expect(await readFile(f.store.delivery("account", f.file.id)!.targetPath)).toEqual(f.content);
+    expect(urls).toHaveLength(6); expect(new Set(urls).size).toBe(1); expect(state.issued).toBeGreaterThan(1);
+    expect(f.store.delivery("account", f.file.id)?.ranges ?? null).toBe(null);
+  } finally { await f.close(); }
+  const down = await fixture(), downState = { issued: 0 }, downUrls: string[] = [];
+  try {
+    const started = fastClock();
+    const failure = await rejection(download(down.store, "account", down.file, down.copy, down.workspace, rotating(down, downState), new AbortController().signal, undefined,
+      async url => { downUrls.push(url); return new Response(null, { status: 503 }); }, { now: fastClock }));
+    expect((failure as { code?: string }).code).toBe("server_unavailable");
+    expect(fastClock() - started).toBeGreaterThanOrEqual(120_000);
+    // 完全没有数据满 30 秒时换过一次地址。
+    expect(new Set(downUrls).size).toBe(2); expect(downUrls.length).toBeLessThan(40);
+    expect(down.store.delivery("account", down.file.id)?.completedAt).toBe(null);
+  } finally { await down.close(); }
+}, 60000);
+
 test.if(nativeFiles)("多连接分段路径经真实文件桥下载、读回校验并发布", async () => {
   const f = await fixture(segmentedContent(7));
   try {
@@ -190,6 +220,21 @@ test.if(nativeFiles)("本地空间预估不截断前缀之后的分块数据，�
     await remainingBytes(f.store, "account", f.file, f.workspace);
     check = await f.workspace.temporary(f.file);
     try { expect((await check.info()).size).toBe(f.file.size); } finally { await check.close(); }
+    expect(f.store.delivery("account", f.file.id)?.ranges?.ranges).toHaveLength(1);
+  } finally { await f.close(); }
+}, 60000);
+
+test.if(nativeFiles)("本地空间预估：还没有连续前缀时保留分段区间，不截断、不清空", async () => {
+  const f = await fixture(segmentedContent(18));
+  try {
+    const S = Number(CHUNK_SIZE), local = await f.workspace.temporary(f.file);
+    await local.write(CHUNK_SIZE, f.content.subarray(S, S + 1048576)); await local.sync(); await local.close();
+    f.store.transition("account", f.file.id, "downloading");
+    f.store.checkpoint("account", f.file.id, 0n, new ContentHasher(f.file.size).prefixDigest(), { mode: "parallel", chunk: CHUNK_SIZE,
+      ranges: [{ offset: CHUNK_SIZE, bytes: 1048576n, sha256: createHash("sha256").update(f.content.subarray(S, S + 1048576)).digest("hex") }] });
+    expect(await remainingBytes(f.store, "account", f.file, f.workspace)).toBe(f.file.size);
+    const check = await f.workspace.temporary(f.file);
+    try { expect((await check.info()).size).toBe(CHUNK_SIZE + 1048576n); } finally { await check.close(); }
     expect(f.store.delivery("account", f.file.id)?.ranges?.ranges).toHaveLength(1);
   } finally { await f.close(); }
 }, 60000);

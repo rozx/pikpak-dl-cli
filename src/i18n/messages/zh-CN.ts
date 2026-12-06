@@ -170,6 +170,7 @@ export const zhCN = {
     remote_request_failed: { reason: "PikPak 请求失败", advice: "稍后按 r 重试。" },
     scan_failed: { reason: "扫描失败", advice: "按 r 重试。" },
     scan_retry_exhausted: { reason: "扫描多次失败", advice: "检查网络后按 r 重试。" },
+    server_unavailable: { reason: "下载服务器暂时不可用", advice: "稍后会自动重试；多次失败后按 r 重试，断点已保存。" },
     share_unavailable: { reason: "分享已失效或无法访问", advice: "确认分享链接仍然有效。" },
     traffic_quota: { reason: "PikPak 下载流量额度已用完", advice: "额度恢复后会自动继续。" },
     truncated_content: { reason: "下载内容不完整", advice: "按 r 重试；断点已保存。" },

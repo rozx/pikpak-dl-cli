@@ -37,6 +37,8 @@ export class Engine {
   private blocked = false;
   // 进度节流按文件分别计算，多个文件同时下载时互不挤占。
   private readonly progressAt = new Map<string, number>();
+  // 本次下载在失败前保存过新进度的文件：文件级重试预算从头计算（fix-concurrent-download-disconnects）。
+  private readonly progressed = new Set<string>();
   // 下载池（add-concurrent-file-downloads 决策 2）：已转存、正在下载、校验或发布的文件，每个有自己的中断控制器。
   private readonly pool = new Map<string, PoolEntry>();
   // 分段下载因限流降低后的并发，按账号在本次运行内记住，下一个文件从这个值开始（不持久化）。
@@ -426,12 +428,13 @@ export class Engine {
         const target = file, remote = copy;
         delivery = async (local, taskSignal) => {
           this.event({ type: "downloading", id: target.id });
-          const remembered = this.concurrency.get(account);
-          await download(this.store, account, target, remote, local, () => this.drive.file(remote.remoteId, taskSignal), taskSignal, bytes => {
+          const remembered = this.concurrency.get(account), before = this.savedBytes(account, target.id);
+          try { await download(this.store, account, target, remote, local, () => this.drive.file(remote.remoteId, taskSignal), taskSignal, bytes => {
             const now = Date.now();
             if (now - (this.progressAt.get(target.id) ?? 0) >= 250) { this.progressAt.set(target.id, now); this.event({ type: "progress", id: target.id, bytes, size: target.size }); }
           }, this.http, { connections: configuredConnections(this.store), ...(remembered === undefined ? {} : { startConnections: remembered }),
-            onConcurrency: current => { this.concurrency.set(account, current); } });
+            onConcurrency: current => { this.concurrency.set(account, current); } }); }
+          catch (error) { if (this.savedBytes(account, target.id) > before) this.progressed.add(target.id); throw error; }
           this.progressAt.delete(target.id);
           this.event({ type: "completed", id: target.id });
         };
@@ -459,9 +462,16 @@ export class Engine {
     });
   }
 
+  // 已写入检查点的字节数：连续前缀加分段区间。
+  private savedBytes(account: string, fileId: string): bigint {
+    const delivery = this.store.delivery(account, fileId);
+    return delivery ? delivery.checkpoint + (delivery.ranges?.ranges ?? []).reduce((total, range) => total + range.bytes, 0n) : 0n;
+  }
+
   // 下载、转存与发布错误的分类；串行步骤与下载池共用。返回值与 step 相同。
   private async failed(error: unknown, file: FileRecord, accessReference: string, signal: AbortSignal): Promise<boolean> {
     const account = this.drive.accountId;
+    const progressed = this.progressed.delete(file.id);
     if (signal.aborted) return false;
     const current = this.store.file(account, file.id);
     const code = (error as { code?: string }).code;
@@ -481,7 +491,7 @@ export class Engine {
         // 账号限流同样对所有在途文件生效。
         this.store.rateLimit(account, error.retryAfterMs ?? 60000); this.store.transientFailure(account, file.id, "rate_limited"); this.haltPool(file.id);
       }
-      else this.store.transientFailure(account, file.id, error instanceof DownloadError ? error.code : "remote_request_failed");
+      else this.store.transientFailure(account, file.id, error instanceof DownloadError ? error.code : "remote_request_failed", Date.now(), progressed);
     } else if (code?.startsWith("SQLITE_")) this.pause("database");
     else this.store.fileError(account, file.id, "local_operation_failed", true);
     this.event({ type: "file_waiting", id: file.id, reason: this.store.file(account, file.id).lastError ?? "paused" }); return true;

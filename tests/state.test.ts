@@ -114,6 +114,23 @@ test("重启不重置自动重试预算，耗尽后显式重试才开启新周�
   expect(f.store.file("account-a", f.file.id).retries).toBe(0n);
 });
 
+test("失败前保存过新进度时，文件级重试预算从头计算", () => {
+  const f = fixture();
+  f.store.transition("account-a", f.file.id, "ready");
+  f.store.transition("account-a", f.file.id, "downloading");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    f.store.transientFailure("account-a", f.file.id, "network_failure");
+    f.store.transition("account-a", f.file.id, "downloading");
+  }
+  expect(f.store.file("account-a", f.file.id).retries).toBe(3n);
+  // 第 4 次失败前有进展：不标记为失败，从第 1 次重新计算，退避也从 1 秒开始。
+  f.store.transientFailure("account-a", f.file.id, "network_failure", 1000, true);
+  expect(f.store.file("account-a", f.file.id)).toMatchObject({ state: "retry_wait", retries: 1n });
+  f.store.transition("account-a", f.file.id, "downloading");
+  f.store.transientFailure("account-a", f.file.id, "network_failure");
+  expect(f.store.file("account-a", f.file.id).retries).toBe(2n);
+});
+
 test("暂停恢复先检查条件，取消其他任务不清除账号暂停", () => {
   const f = fixture();
   const conditions = { authenticated: false, permitted: true, writable: true, hasSpace: true, targetAvailable: true, trafficAvailable: true };

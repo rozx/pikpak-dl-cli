@@ -6,7 +6,7 @@ import type { Lease } from "./lease";
 import { retryAfter } from "../pikpak/protocol";
 
 export type DownloadTransport = (url: string, init: RequestInit) => Promise<Response>;
-// status：需要协调器处理的状态码（401/403 地址失效、429 限流、402 流量、5xx）；
+// status：需要协调器处理的状态码（401/403 地址失效、429 限流、402 流量、5xx 节点暂时不可用）；
 // ignored：服务端忽略 Range 返回 200，响应体未读，由协调器决定按顺序接收或放弃；mismatch：Range 响应异常，响应体已丢弃。
 export type RangeOutcome = { kind: "complete" } | { kind: "status"; status: number; retryAfterMs?: number }
   | { kind: "ignored"; response: Response } | { kind: "mismatch"; status: number };

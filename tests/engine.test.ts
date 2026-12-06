@@ -270,6 +270,27 @@ test.if(nativeFiles)("副本缺失但源已更新时不拼接旧版，模糊 404
   }
 });
 
+test.if(nativeFiles)("每次断开前都有进展时不耗尽文件级重试预算", async () => {
+  const f = await fixture(1); const signal = new AbortController().signal; let attempts = 0;
+  // 每个请求只给出 5 字节就断开，40 字节的文件要断 7 次；每次都保存了新进度，重试次数从头计算。
+  const engine = new Engine(f.store, f.secrets, new Drive(f.api, "account"), localFiles(), () => {}, async (url, init) => {
+    const response = await f.fetch(url, init);
+    if (!url.endsWith("copy-1") || response.status !== 206 || !(init.headers as Record<string, string>).Range?.startsWith("bytes=")) return response;
+    attempts++;
+    const body = new Uint8Array(await response.arrayBuffer());
+    return new Response(body.slice(0, 5), { status: 206, headers: response.headers });
+  }, async () => {});
+  try {
+    for (let step = 0; step < 24; step++) {
+      if (!await advance(engine, signal) && f.store.files("account")[0]!.state === "completed") break;
+      const db = new Database(join(f.root, "db.sqlite")); db.exec("UPDATE files SET retry_at=0 WHERE state='retry_wait'"); db.close();
+    }
+    const file = f.store.files("account")[0]!;
+    expect(attempts).toBeGreaterThan(4);
+    expect(file.state).toBe("completed"); expect(file.retries).toBe(1n);
+  } finally { await f.close(); }
+});
+
 test.if(nativeFiles)("部分失败耗尽预算后显式重试，成功版本即使本地缺失也不重下", async () => {
   const f = await fixture(); const signal = new AbortController().signal; let failing = true, successfulReads = 0;
   const engine = new Engine(f.store, f.secrets, new Drive(f.api, "account"), localFiles(), () => {}, async (url, init) => {
