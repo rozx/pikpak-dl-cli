@@ -94,7 +94,7 @@ test.if(nativeFiles)("一个文件触发流量配额：暂停执行并停止其�
 
 test.if(nativeFiles)("一个文件反复失败只影响它自己，其他文件继续完成", async () => {
   const f = await engineFixture(localFiles(), 3); f.state.limit = 10n ** 9n; f.store.setConfig("max_active_files", "3");
-  const { engine } = instrument(f, { respond: url => url.endsWith("/copy-2") ? new Response("busy", { status: 503 }) : undefined });
+  const { engine } = instrument(f, { respond: url => { if (url.endsWith("/copy-2")) throw Error("connection reset"); return undefined; } });
   try {
     await drain(engine);
     const states = f.store.files("account").map(file => file.state);

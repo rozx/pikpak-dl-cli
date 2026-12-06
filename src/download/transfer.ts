@@ -2,7 +2,6 @@ import type { Store, FileRecord, CopyRecord } from "../state/store";
 import { READ_BLOCK, type LocalFile } from "../platform/files";
 import type { RemoteFile } from "../pikpak/drive";
 import { ContentHasher } from "./gcid";
-import { originalLink, secureDownloadUrl } from "./original-link";
 import { hashFile, publishVerified } from "./publish";
 import type { FileWorkspace } from "./workspace";
 import { retryAfter } from "../pikpak/protocol";
@@ -10,6 +9,7 @@ import { CHUNK_SIZE } from "../state/ranges";
 import { UrlLease } from "./lease";
 import { downloadSegmented, SequentialFallback } from "./segmented";
 import { DownloadError } from "./download-error";
+import { NodeAvailability } from "./availability";
 export { DownloadError } from "./download-error";
 import type { DownloadTransport } from "./range-worker";
 export type { DownloadTransport } from "./range-worker";
@@ -55,14 +55,16 @@ export async function download(store: Store, accountId: string, file: FileRecord
     if (value.id !== copy.remoteId || value.size !== file.size || value.gcid !== file.gcid) throw new DownloadError("version_changed");
     return value;
   };
-  let remote = await check();
+  await check();
+  // 两条路径共用一份地址租约：地址能用就一直用，定期只核对版本（keep-download-address）。
+  const clock = options.now ?? Date.now, lease = new UrlLease(check, clock);
   const local = await workspace.temporary(file);
   let offset = 0n, hasher = new ContentHasher(file.size), checkpoint = 0n;
   let closed = false, sequential = false;
   const save = async () => {
     await local.sync(); store.checkpoint(accountId, file.id, offset, hasher.prefixDigest()); checkpoint = offset;
   };
-  // 单连接顺序路径：每段重新核对版本与下载地址，只有一个在途下载连接。
+  // 单连接顺序路径：只有一个在途下载连接，每段开始前取租约（最长 30 秒核对一次版本，地址不变）。
   // restarts：已用掉的 Range 重启次数；从分段路径回退时已用掉 1 次，再次出现 Range 异常直接报 range_mismatch。
   const sequentialDownload = async (restarts = 0): Promise<{ gcid: string; sha256: string }> => {
     sequential = true;
@@ -76,19 +78,22 @@ export async function download(store: Store, accountId: string, file: FileRecord
     await local.truncate(offset);
     if (store.file(accountId, file.id).state !== "downloading") store.transition(accountId, file.id, "downloading");
     await save();
-    let addressRetries = 0, rangeRestarts = restarts;
+    let rangeRestarts = restarts;
+    const availability = new NodeAvailability(clock);
+    // 按注入的时钟等待，中断时立即结束。
+    const pause = async (ms: number) => {
+      for (const until = clock() + ms; !signal.aborted && clock() < until;) await Bun.sleep(Math.min(100, Math.max(1, until - clock())));
+    };
     while (offset < file.size) {
       if (signal.aborted) throw signal.reason ?? Error("interrupted");
-      remote = await check();
-      const link = originalLink(remote.raw), endpoint = link && secureDownloadUrl(link.url);
-      if (!endpoint) throw new DownloadError("unsupported_download_url");
+      const leased = await lease.get();
       const end = offset + 8388608n < file.size ? offset + 8388607n : file.size - 1n;
       let response: Response;
       const stalled = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => stalled.abort(), 20000);
       try {
-        response = await http(endpoint.url.href, { headers: { Range: `bytes=${offset}-${end}`, "Accept-Encoding": "identity" }, redirect: "error",
-          keepalive: false, signal: AbortSignal.any([signal, stalled.signal]) });
+        response = await http(leased.url, { headers: { Range: `bytes=${offset}-${end}`, "Accept-Encoding": "identity" }, redirect: "error",
+          signal: AbortSignal.any([signal, stalled.signal]) });
       } catch { throw new DownloadError("network_failure"); }
       finally { clearTimeout(timer); timer = undefined; }
       if (response.status === 429 || response.status === 402) {
@@ -97,7 +102,17 @@ export async function download(store: Store, accountId: string, file: FileRecord
       }
       if (response.status === 401 || response.status === 403) {
         await response.body?.cancel();
-        if (++addressRetries > 2) throw new DownloadError("url_refresh_exhausted");
+        // 自上次成功响应以来刷新超过 2 次时，租约抛出 url_refresh_exhausted。
+        await lease.invalidate(leased.generation);
+        continue;
+      }
+      if (response.status >= 500) {
+        // 下载节点暂时不可用（见 availability.ts）：退避后重试，不当作 Range 异常，也不消耗文件级重试。
+        await response.body?.cancel();
+        const next = availability.refused(retryAfter(response.headers.get("retry-after")));
+        if (!next) throw new DownloadError("server_unavailable");
+        await pause(next.pauseMs);
+        if (next.replace && !signal.aborted) await lease.replace(leased.generation);
         continue;
       }
       const validRange = response.status === 206 && response.headers.get("content-range") === `bytes ${offset}-${end}/${file.size}`;
@@ -109,6 +124,7 @@ export async function download(store: Store, accountId: string, file: FileRecord
         }
         throw new DownloadError("range_mismatch");
       }
+      lease.succeeded(); availability.accepted();
       const stop = fullResponse ? file.size : end + 1n;
       const reader = response.body.getReader();
       try {
@@ -118,12 +134,12 @@ export async function download(store: Store, accountId: string, file: FileRecord
           if (part.done) break;
           if (signal.aborted) throw signal.reason ?? Error("interrupted");
           if (offset + BigInt(part.value.byteLength) > stop) throw new DownloadError("range_mismatch");
-          await local.write(offset, part.value); hasher.update(part.value); offset += BigInt(part.value.byteLength); progress(offset);
+          availability.received(); await local.write(offset, part.value); hasher.update(part.value); offset += BigInt(part.value.byteLength); progress(offset);
           if (offset - checkpoint >= 1048576n) await save();
         }
       } finally { clearTimeout(timer); await reader.cancel().catch(() => {}); }
       if (offset !== stop) throw new DownloadError("truncated_content");
-      await save(); addressRetries = 0;
+      await save();
     }
     await check(); await save();
     return hasher.digest();
@@ -134,7 +150,7 @@ export async function download(store: Store, accountId: string, file: FileRecord
     let digest: { gcid: string; sha256: string }, fromDisk = false;
     if (parallel) {
       try {
-        digest = await downloadSegmented({ store, accountId, file, local, connections, http, signal, progress, lease: new UrlLease(check, options.now),
+        digest = await downloadSegmented({ store, accountId, file, local, connections, http, signal, progress, lease,
           ...(options.now ? { now: options.now } : {}), ...(options.headerTimeoutMs === undefined ? {} : { headerTimeoutMs: options.headerTimeoutMs }),
           ...(options.stallTimeoutMs === undefined ? {} : { stallTimeoutMs: options.stallTimeoutMs }),
           ...(options.startConnections === undefined ? {} : { startConnections: options.startConnections }),

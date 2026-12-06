@@ -11,7 +11,7 @@ const size = CHUNK_SIZE + 4096n;
 const content = new Uint8Array(Number(size)).map((_, index) => (index * 31 + 7) % 251);
 const lease = { generation: 1, url: "https://cdn.mypikpak.net/signed", forced: false };
 const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-type Seen = { range: string | null; auth: boolean; encoding: string | null; redirect: RequestRedirect | undefined; keepalive: boolean | undefined };
+type Seen = { range: string | null; auth: boolean; encoding: string | null; redirect: RequestRedirect | undefined };
 
 // 按请求的 Range 返回内容；shape 可改写状态、头或响应体，用来构造各种异常。
 function server(shape: (start: number, end: number) => Partial<{ status: number; headers: Record<string, string>; body: BodyInit | null }> = () => ({})) {
@@ -19,7 +19,7 @@ function server(shape: (start: number, end: number) => Partial<{ status: number;
   const http: DownloadTransport = async (url, init) => {
     expect(url).toBe(lease.url);
     const headers = new Headers(init.headers), range = headers.get("range");
-    seen.push({ range, auth: headers.has("authorization"), encoding: headers.get("accept-encoding"), redirect: init.redirect, keepalive: init.keepalive });
+    seen.push({ range, auth: headers.has("authorization"), encoding: headers.get("accept-encoding"), redirect: init.redirect });
     const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(range!)!.map(Number) as [number, number, number];
     const custom = shape(start, end);
     return new Response(custom.body === undefined ? content.slice(start, end + 1) : custom.body, { status: custom.status ?? 206,
@@ -33,11 +33,11 @@ function request(plan: ChunkPlan, http: DownloadTransport, extra: Partial<RangeR
   return { file, chunk, get bytes() { return bytes; }, run: () => receiveRange({ http, lease, chunk, size, file, signal, onBytes: count => { bytes += count; }, ...extra }) };
 }
 
-test("正确的 206：只发 Range 与 identity，不带账号令牌、不跟随重定向也不复用连接，写入后计入分块摘要", async () => {
+test("正确的 206：只发 Range 与 identity，不带账号令牌且不跟随重定向，写入后计入分块摘要", async () => {
   const { http, seen } = server();
   const plan = new ChunkPlan(size, 0n, 2), job = request(plan, http);
   expect(await job.run()).toEqual({ kind: "complete" });
-  expect(seen).toEqual([{ range: `bytes=0-${CHUNK_SIZE - 1n}`, auth: false, encoding: "identity", redirect: "error", keepalive: false }]);
+  expect(seen).toEqual([{ range: `bytes=0-${CHUNK_SIZE - 1n}`, auth: false, encoding: "identity", redirect: "error" }]);
   expect(job.file.data).toEqual(content.slice(0, Number(CHUNK_SIZE)));
   expect(job.chunk.received).toBe(CHUNK_SIZE); expect(job.bytes).toBe(Number(CHUNK_SIZE));
   expect(job.chunk.hash.copy().digest("hex")).toBe(sha(content.slice(0, Number(CHUNK_SIZE))));

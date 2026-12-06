@@ -65,19 +65,76 @@ test("强制刷新后的新一代地址仍被拒绝时并发减半；刷新超�
   const lease = leaseFor(f.file);
   const job = runSegmented(f, new MemoryFile(), server.http, { lease: lease.lease });
   expect(await job.result).toEqual(f.digest);
-  // 第 1、2 代被拒绝后至少刷新到第 3 代；加速时钟下也可能因 30 秒有效期再刷新。
+  // 第 1、2 代被拒绝后至少刷新到第 3 代；加速时钟下也可能因 30 秒的版本核对再取一次元数据。
   expect(lease.state.calls).toBeGreaterThanOrEqual(3); expect(job.concurrency).toContain(2);
   const exhausted = await setup(content, cleanups);
   const denied = cdn(content, () => new Response(null, { status: 403 }));
   expect(code(await rejection(runSegmented(exhausted, new MemoryFile(), denied.http).result))).toBe("url_refresh_exhausted");
 });
 
+// 连接一建立就断开：响应头正常，但没有任何响应体。
+const dropped = { body: new Uint8Array(0) };
+
 test("同一分块连续失败 3 次时上报最后一次的错误", async () => {
   const content = bytes(3 * S, 7), f = await setup(content, cleanups);
-  const server = cdn(content, () => new Response(null, { status: 503 }));
-  expect(code(await rejection(runSegmented(f, new MemoryFile(), server.http, { startConnections: 1 }).result))).toBe("network_failure");
+  const server = cdn(content, () => dropped);
+  expect(code(await rejection(runSegmented(f, new MemoryFile(), server.http, { startConnections: 1 }).result))).toBe("truncated_content");
   expect(server.requests.map(request => request.start)).toEqual([0, 0, 0]);
 });
+
+test("下载节点返回 503：退避后继续，不计入失败预算，不降低并发，也不上报", async () => {
+  const content = bytes(4 * S + 9, 15), f = await setup(content, cleanups);
+  // 探测连接在同一分块上连续 5 次被拒绝（退避 1、2、4、8、8 秒），超过“同一分块 3 次”的预算。
+  const server = cdn(content, request => request.index < 5 ? new Response(null, { status: 503 }) : undefined);
+  const lease = leaseFor(f.file);
+  const job = runSegmented(f, new MemoryFile(), server.http, { lease: lease.lease });
+  expect(await job.result).toEqual(f.digest);
+  expect(server.requests.slice(0, 6).map(request => request.start)).toEqual([0, 0, 0, 0, 0, 0]); expect(job.concurrency).toEqual([4]);
+  // 被拒绝的时间不到 30 秒，一直用同一个地址。
+  expect(new Set(server.requests.map(request => request.url)).size).toBe(1);
+}, 30000);
+
+test("其他连接还在收数据时，503 一直等待而不上报", async () => {
+  const content = bytes(3 * S, 16), f = await setup(content, cleanups);
+  let refused = 0;
+  // 第 0 块每 64 KiB 停顿一下，按加速时钟历时超过 120 秒；其余分块在它完成之前一直被拒绝。
+  let firstDone = false;
+  const server = cdn(content, request => {
+    if (request.start < S) return undefined;
+    if (!firstDone) { refused++; return new Response(null, { status: 503 }); }
+    return undefined;
+  });
+  const slow: typeof server.http = async (url, init) => {
+    const response = await server.http(url, init);
+    if (response.status !== 206 || !new Headers(init.headers).get("range")!.startsWith("bytes=0-")) return response;
+    const reader = response.body!.getReader();
+    return new Response(new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await Bun.sleep(25);
+        const part = await reader.read();
+        if (part.done) { firstDone = true; controller.close(); } else controller.enqueue(part.value);
+      },
+      cancel: reason => reader.cancel(reason),
+    }), { status: 206, headers: response.headers });
+  };
+  const started = fastClock();
+  const job = runSegmented(f, new MemoryFile(), slow);
+  expect(await job.result).toEqual(f.digest);
+  expect(fastClock() - started).toBeGreaterThan(120_000); expect(refused).toBeGreaterThan(3);
+}, 30000);
+
+test("503 持续且完全没有数据：满 30 秒换一次地址，满 120 秒上报 server_unavailable", async () => {
+  const content = bytes(3 * S, 17), f = await setup(content, cleanups);
+  const server = cdn(content, () => new Response(null, { status: 503, headers: { "x-xos-err-desc": "14" } }));
+  const lease = leaseFor(f.file);
+  const started = fastClock();
+  const error = await rejection(runSegmented(f, new MemoryFile(), server.http, { lease: lease.lease }).result);
+  expect(code(error)).toBe("server_unavailable");
+  expect(fastClock() - started).toBeGreaterThanOrEqual(120_000);
+  // 退避到最长 8 秒：120 秒内的请求数有限，不会连续猛发。
+  expect(server.requests.length).toBeLessThan(40);
+  expect(new Set(server.requests.map(request => request.url)).size).toBe(2);
+}, 30000);
 
 test("全文件连续 6 次请求失败且期间没有分块完成时上报，不等任何单个分块用完预算", async () => {
   const content = bytes(6 * S, 8), f = await setup(content, cleanups);
@@ -85,11 +142,11 @@ test("全文件连续 6 次请求失败且期间没有分块完成时上报，�
   // 每个分块前两次失败；第三次成功但响应体延迟到达，期间其他分块的失败先累计到 6 次。
   const server = cdn(content, request => {
     const count = (attempts.get(request.start) ?? 0) + 1; attempts.set(request.start, count);
-    return count <= 2 ? new Response(null, { status: 503 }) : { delayMs: 2000 };
+    return count <= 2 ? dropped : { delayMs: 2000 };
   });
   const started = Date.now();
   // 8 个连接：连续失败时并发会逐步降低，仍有足够的连接让失败在分块完成前累计到 6 次。
-  expect(code(await rejection(runSegmented(f, new MemoryFile(), server.http, { connections: 8 }).result))).toBe("network_failure");
+  expect(code(await rejection(runSegmented(f, new MemoryFile(), server.http, { connections: 8 }).result))).toBe("truncated_content");
   expect(Date.now() - started).toBeLessThan(2000);
   expect([...attempts.values()].every(count => count <= 3)).toBe(true);
   expect(server.requests.filter(request => (attempts.get(request.start) ?? 0) > 0).length).toBeGreaterThanOrEqual(6);
@@ -111,7 +168,7 @@ test("连续 3 次请求没有收到任何字节就失败时，本文件的并�
   const server = cdn(content, request => {
     const count = (attempts.get(request.start) ?? 0) + 1; attempts.set(request.start, count);
     if (request.start === 0) return { delayMs: 1000 };
-    return count <= 2 ? new Response(null, { status: 503 }) : { delayMs: 1000 };
+    return count <= 2 ? dropped : { delayMs: 1000 };
   });
   const job = runSegmented(f, new MemoryFile(), server.http);
   expect(await job.result).toEqual(f.digest);

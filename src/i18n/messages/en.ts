@@ -166,6 +166,7 @@ Usage: pikpak-dl-cli                  Open the full-screen interface in an inter
     remote_request_failed: { reason: "A PikPak request failed", advice: "Press r to retry later." },
     scan_failed: { reason: "Scan failed", advice: "Press r to retry." },
     scan_retry_exhausted: { reason: "Scanning failed several times", advice: "Check your network, then press r to retry." },
+    server_unavailable: { reason: "The download server is temporarily unavailable", advice: "It will retry automatically; if it keeps failing, press r to retry. Progress is saved." },
     share_unavailable: { reason: "The share has expired or cannot be accessed", advice: "Make sure the share link is still valid." },
     traffic_quota: { reason: "Your PikPak download traffic quota is used up", advice: "It continues automatically once the quota resets." },
     truncated_content: { reason: "The downloaded content is incomplete", advice: "Press r to retry; progress is saved." },

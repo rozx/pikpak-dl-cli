@@ -6,7 +6,7 @@ import type { Lease } from "./lease";
 import { retryAfter } from "../pikpak/protocol";
 
 export type DownloadTransport = (url: string, init: RequestInit) => Promise<Response>;
-// status：需要协调器处理的状态码（401/403 地址失效、429 限流、402 流量、5xx）；
+// status：需要协调器处理的状态码（401/403 地址失效、429 限流、402 流量、5xx 节点暂时不可用）；
 // ignored：服务端忽略 Range 返回 200，响应体未读，由协调器决定按顺序接收或放弃；mismatch：Range 响应异常，响应体已丢弃。
 export type RangeOutcome = { kind: "complete" } | { kind: "status"; status: number; retryAfterMs?: number }
   | { kind: "ignored"; response: Response } | { kind: "mismatch"; status: number };
@@ -26,10 +26,7 @@ export async function receiveRange(request: RangeRequest): Promise<RangeOutcome>
   let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => stalled.abort(), request.headerTimeoutMs ?? 20_000);
   let response: Response;
   try {
-    // 不复用连接（keepalive: false）：分块请求每个要几分钟，握手开销可以忽略；复用池里空闲的连接可能已被 CDN 关闭，
-    // 多个文件同时下载时请求一发出就断开，计入失败预算（fix-concurrent-download-disconnects）。
-    response = await request.http(request.lease.url, { headers: { Range: `bytes=${from}-${last}`, "Accept-Encoding": "identity" }, redirect: "error",
-      keepalive: false, signal: combined });
+    response = await request.http(request.lease.url, { headers: { Range: `bytes=${from}-${last}`, "Accept-Encoding": "identity" }, redirect: "error", signal: combined });
   } catch {
     if (signal.aborted) throw signal.reason ?? Error("interrupted");
     throw new DownloadError("network_failure");

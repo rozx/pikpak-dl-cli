@@ -168,6 +168,7 @@ PikPak クラウドドライブをダウンロードの中継に使います。�
     remote_request_failed: { reason: "PikPak へのリクエストに失敗しました", advice: "しばらくしてから r で再試行してください。" },
     scan_failed: { reason: "スキャンに失敗しました", advice: "r で再試行してください。" },
     scan_retry_exhausted: { reason: "スキャンが何度も失敗しました", advice: "ネットワークを確認してから r で再試行してください。" },
+    server_unavailable: { reason: "ダウンロードサーバーが一時的に利用できません", advice: "自動で再試行します。失敗が続く場合は r で再試行してください。進捗は保存されています。" },
     share_unavailable: { reason: "共有の期限が切れているか、アクセスできません", advice: "共有リンクがまだ有効か確認してください。" },
     traffic_quota: { reason: "PikPak のダウンロード転送量を使い切りました", advice: "転送量が回復すると自動で続行します。" },
     truncated_content: { reason: "ダウンロードした内容が不完全です", advice: "r で再試行してください。進捗は保存されています。" },
