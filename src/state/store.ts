@@ -347,14 +347,17 @@ export class Store {
       this.run("UPDATE files SET state=? WHERE id=?", next, fileId);
     });
   }
-  transientFailure(accountId: string, fileId: string, reason: string, now = Date.now()): void {
+  // progressed：失败前这次尝试保存过新的下载进度。这时之前用掉的次数不再累计，从第 1 次重新计算，
+  // 长时间下载中零星的断线不会耗尽预算；连续没有进展的失败仍在 3 次重试后标记为失败。
+  transientFailure(accountId: string, fileId: string, reason: string, now = Date.now(), progressed = false): void {
     if (!/^[a-z_]{1,64}$/.test(reason)) throw new AppError("invalid_input");
     this.transaction(() => {
       const file = this.file(accountId, fileId);
       if (!["ready", "downloading", "verifying", "awaiting_remote", "retry_wait"].includes(file.state)) throw new AppError("invalid_transition");
-      const next = file.retries >= 3n ? "failed" : "retry_wait";
-      this.run("UPDATE files SET state=?,retries=?,retry_at=?,last_error=? WHERE id=?", next, file.retries < 3n ? file.retries + 1n : 3n,
-        next === "failed" ? null : BigInt(now + 1000 * 2 ** Number(file.retries)), reason, fileId);
+      const used = progressed ? 0n : file.retries;
+      const next = used >= 3n ? "failed" : "retry_wait";
+      this.run("UPDATE files SET state=?,retries=?,retry_at=?,last_error=? WHERE id=?", next, used < 3n ? used + 1n : 3n,
+        next === "failed" ? null : BigInt(now + 1000 * 2 ** Number(used)), reason, fileId);
     });
   }
   beginOperation(accountId: string, fileId: string, kind: "restore" | "delete" | "publish", payload: OperationPayload = {}): string {

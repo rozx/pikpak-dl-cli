@@ -26,7 +26,10 @@ export async function receiveRange(request: RangeRequest): Promise<RangeOutcome>
   let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => stalled.abort(), request.headerTimeoutMs ?? 20_000);
   let response: Response;
   try {
-    response = await request.http(request.lease.url, { headers: { Range: `bytes=${from}-${last}`, "Accept-Encoding": "identity" }, redirect: "error", signal: combined });
+    // 不复用连接（keepalive: false）：分块请求每个要几分钟，握手开销可以忽略；复用池里空闲的连接可能已被 CDN 关闭，
+    // 多个文件同时下载时请求一发出就断开，计入失败预算（fix-concurrent-download-disconnects）。
+    response = await request.http(request.lease.url, { headers: { Range: `bytes=${from}-${last}`, "Accept-Encoding": "identity" }, redirect: "error",
+      keepalive: false, signal: combined });
   } catch {
     if (signal.aborted) throw signal.reason ?? Error("interrupted");
     throw new DownloadError("network_failure");

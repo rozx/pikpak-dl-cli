@@ -88,11 +88,35 @@ test("全文件连续 6 次请求失败且期间没有分块完成时上报，�
     return count <= 2 ? new Response(null, { status: 503 }) : { delayMs: 2000 };
   });
   const started = Date.now();
-  expect(code(await rejection(runSegmented(f, new MemoryFile(), server.http).result))).toBe("network_failure");
+  // 8 个连接：连续失败时并发会逐步降低，仍有足够的连接让失败在分块完成前累计到 6 次。
+  expect(code(await rejection(runSegmented(f, new MemoryFile(), server.http, { connections: 8 }).result))).toBe("network_failure");
   expect(Date.now() - started).toBeLessThan(2000);
   expect([...attempts.values()].every(count => count <= 3)).toBe(true);
   expect(server.requests.filter(request => (attempts.get(request.start) ?? 0) > 0).length).toBeGreaterThanOrEqual(6);
 });
+
+test("长时间下载中零星断线：断开前收到过新字节的请求不累计失败预算", async () => {
+  const content = bytes(3 * S + 77, 13), f = await setup(content, cleanups);
+  // 每个请求只给出 1 MiB 就断开，一个分块要断 8 次才完成，远超“同一分块 3 次”“全文件 6 次”的预算。
+  const server = cdn(content, request => ({ body: content.slice(request.start, Math.min(request.end + 1, request.start + 1048576)) }));
+  const job = runSegmented(f, new MemoryFile(), server.http);
+  expect(await job.result).toEqual(f.digest);
+  expect(server.requests.length).toBeGreaterThan(24);
+}, 30000);
+
+test("连续 3 次请求没有收到任何字节就失败时，本文件的并发减 1", async () => {
+  const content = bytes(4 * S, 14), f = await setup(content, cleanups);
+  const attempts = new Map<number, number>();
+  // 第 0 块慢慢返回；其他分块前两次请求失败、没有收到字节，第三次成功但也慢慢返回，期间没有分块完成。
+  const server = cdn(content, request => {
+    const count = (attempts.get(request.start) ?? 0) + 1; attempts.set(request.start, count);
+    if (request.start === 0) return { delayMs: 1000 };
+    return count <= 2 ? new Response(null, { status: 503 }) : { delayMs: 1000 };
+  });
+  const job = runSegmented(f, new MemoryFile(), server.http);
+  expect(await job.result).toEqual(f.digest);
+  expect(job.concurrency).toContain(3);
+}, 30000);
 
 test("多个连接写入时本地写入失败：停止全部连接，原错误原样上报，检查点可以核对", async () => {
   const content = bytes(4 * S, 9);

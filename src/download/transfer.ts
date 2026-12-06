@@ -88,7 +88,7 @@ export async function download(store: Store, accountId: string, file: FileRecord
       let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => stalled.abort(), 20000);
       try {
         response = await http(endpoint.url.href, { headers: { Range: `bytes=${offset}-${end}`, "Accept-Encoding": "identity" }, redirect: "error",
-          signal: AbortSignal.any([signal, stalled.signal]) });
+          keepalive: false, signal: AbortSignal.any([signal, stalled.signal]) });
       } catch { throw new DownloadError("network_failure"); }
       finally { clearTimeout(timer); timer = undefined; }
       if (response.status === 429 || response.status === 402) {

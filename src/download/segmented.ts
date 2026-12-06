@@ -9,8 +9,11 @@ import { DownloadError } from "./download-error";
 import type { UrlLease } from "./lease";
 
 const SAVE_EVERY = 4n * 1048576n, READ = BigInt(READ_BLOCK);
-// 失败预算（决策 8）：同一分块连续失败 3 次，或全文件连续 6 次请求失败且期间没有分块完成。
-const CHUNK_FAILURES = 3, FILE_FAILURES = 6, RETRY_PAUSE_MS = 500;
+// 失败预算（决策 8）：同一分块连续 3 次请求没有收到新字节就失败，或全文件连续 6 次这样的请求失败且期间没有分块完成。
+// 收到过新字节的请求断开时预算清零：CDN 单连接只有几十 KiB/s，一个 8 MiB 分块要几分钟，只在分块完成时清零的话，
+// 长时间下载中零星的断线会累计到预算上限，整个文件随之停下（fix-concurrent-download-disconnects）。
+// 重试间隔按连续失败次数从 0.5 秒指数退避，最长 8 秒。
+const CHUNK_FAILURES = 3, FILE_FAILURES = 6, RETRY_PAUSE_MS = 500, RETRY_PAUSE_MAX_MS = 8_000;
 // 限流自适应（决策 7）：冷却时间取 Retry-After 并限制在 1–60 秒，缺省 5 秒；连续完成 16 个分块后恢复 1 个连接。
 const COOLDOWN_DEFAULT_MS = 5_000, COOLDOWN_MAX_MS = 60_000, RECOVER_AFTER = 16, FORBIDDEN_PAUSE_MS = 2_000;
 
@@ -112,9 +115,15 @@ export async function downloadSegmented(options: SegmentedDownload): Promise<{ g
   let consecutive = 0, streak = 0;
   const lower = (to: number) => { if (to < gate.current) { gate.current = to; streak = 0; options.onConcurrency?.(gate.current); } };
   // 网络失败、截断、5xx：分块放回队列并保留已验证字节；超出预算时以最后一次的错误上报，由 engine 计入文件级有限重试。
-  const failed = (chunk: Chunk, error: DownloadError) => {
+  // progressed：这次请求写入过新字节。这样的断开只算一次新的失败，不与之前的失败累计。
+  // 连续 3 次请求没有收到任何字节就失败，多半是服务端或网络承受不了当前连接数（多个文件同时下载时合计连接数成倍增加），
+  // 把本文件的并发减 1（同一波失败只减一次），持续成功后逐步恢复。
+  const failed = (chunk: Chunk, error: DownloadError, progressed: boolean) => {
+    if (progressed) { chunk.failures = 0; consecutive = 0; }
     consecutive++;
-    if (++chunk.failures >= CHUNK_FAILURES || consecutive >= FILE_FAILURES) fail(error); else gate.coolDown(now() + RETRY_PAUSE_MS);
+    if (++chunk.failures >= CHUNK_FAILURES || consecutive >= FILE_FAILURES) { fail(error); return; }
+    if (!progressed && consecutive >= 3 && gate.current > 1 && !gate.cooling()) lower(gate.current - 1);
+    gate.coolDown(now() + Math.min(RETRY_PAUSE_MAX_MS, RETRY_PAUSE_MS * 2 ** (consecutive - 1)));
   };
   const completed = (chunk: Chunk) => {
     chunk.failures = 0; consecutive = 0;
@@ -130,6 +139,7 @@ export async function downloadSegmented(options: SegmentedDownload): Promise<{ g
   };
 
   const worker = async (chunk: Chunk): Promise<void> => {
+    const before = chunk.received;
     try {
       const lease = await options.lease.get();
       const outcome = await receiveRange({ http: options.http, lease, chunk, size: file.size, file: local, signal: combined,
@@ -148,12 +158,12 @@ export async function downloadSegmented(options: SegmentedDownload): Promise<{ g
       }
       if (outcome.status === 429) { rateLimited(outcome.retryAfterMs); return; }
       if (outcome.status === 402) throw new DownloadError("traffic_quota");
-      failed(chunk, new DownloadError("network_failure"));
+      failed(chunk, new DownloadError("network_failure"), chunk.received > before);
     } catch (error) {
       plan.release(chunk);
       if (combined.aborted) return;
       if (error instanceof DownloadError && error.code === "range_mismatch") fail(new SequentialFallback());
-      else if (error instanceof DownloadError && (error.code === "network_failure" || error.code === "truncated_content")) failed(chunk, error);
+      else if (error instanceof DownloadError && (error.code === "network_failure" || error.code === "truncated_content")) failed(chunk, error, chunk.received > before);
       else fail(error);
     }
   };
