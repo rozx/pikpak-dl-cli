@@ -27,6 +27,12 @@ export async function remainingBytes(store: Store, accountId: string, file: File
   const local = await workspace.temporary(file);
   try {
     const delivery = store.delivery(accountId, file.id)!; const info = await local.info();
+    // 还没有连续前缀、只有分段区间时保留区间，由分段路径逐个核对。否则第一个分块完成之前的每次重试都会丢掉已收到的数据，
+    // 文件级重试也会把重新下载同样的字节误当作新的进展（fix-concurrent-download-disconnects）。
+    if (delivery.checkpoint === 0n && delivery.ranges?.mode === "parallel" && delivery.ranges.ranges.length > 0) {
+      if (info.size > file.size) { await local.truncate(file.size); await local.sync(); }
+      return file.size;
+    }
     if (delivery.checkpoint > 0n && delivery.checkpoint <= file.size && info.size >= delivery.checkpoint && delivery.prefixSha256) {
       const hash = await prefix(local, file.size, delivery.checkpoint, signal);
       if (hash.prefixDigest() === delivery.prefixSha256) {

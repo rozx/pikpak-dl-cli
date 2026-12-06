@@ -224,6 +224,21 @@ test.if(nativeFiles)("本地空间预估不截断前缀之后的分块数据，�
   } finally { await f.close(); }
 }, 60000);
 
+test.if(nativeFiles)("本地空间预估：还没有连续前缀时保留分段区间，不截断、不清空", async () => {
+  const f = await fixture(segmentedContent(18));
+  try {
+    const S = Number(CHUNK_SIZE), local = await f.workspace.temporary(f.file);
+    await local.write(CHUNK_SIZE, f.content.subarray(S, S + 1048576)); await local.sync(); await local.close();
+    f.store.transition("account", f.file.id, "downloading");
+    f.store.checkpoint("account", f.file.id, 0n, new ContentHasher(f.file.size).prefixDigest(), { mode: "parallel", chunk: CHUNK_SIZE,
+      ranges: [{ offset: CHUNK_SIZE, bytes: 1048576n, sha256: createHash("sha256").update(f.content.subarray(S, S + 1048576)).digest("hex") }] });
+    expect(await remainingBytes(f.store, "account", f.file, f.workspace)).toBe(f.file.size);
+    const check = await f.workspace.temporary(f.file);
+    try { expect((await check.info()).size).toBe(CHUNK_SIZE + 1048576n); } finally { await check.close(); }
+    expect(f.store.delivery("account", f.file.id)?.ranges?.ranges).toHaveLength(1);
+  } finally { await f.close(); }
+}, 60000);
+
 test.if(nativeFiles)("服务端不支持 Range：探测收到 200 后改走顺序路径完成，并记住顺序模式", async () => {
   const f = await fixture(segmentedContent(19));
   try {
