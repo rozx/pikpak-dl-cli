@@ -68,7 +68,7 @@ bun run build bun-windows-x64                  # 单文件产物输出到 dist/�
 - 副本可以被删除的前提是 `pikpak/ownership.ts` 的创建证据，即转存任务、精确来源映射、时序与 GCID；删除前还要用 `unchangedOwnedCopy` 重新核对远端元数据。删除有两条路径：
   - 自动回收 `SpaceManager.ensure`：按需触发、最旧优先，并等待云盘容量反映释放。
   - 手动或全部释放 `SpaceManager.releaseMany`：批量删除，以副本不可见为准确认。
-  - 两者共用 `Engine` 内的云端操作锁。已完成或已取消任务的副本释放后，任务记录随之删除（`store.forgetFile` / `forgetShare`）；已取消文件先经 `FileWorkspace.discardTemporary` 核对并删除未完成的临时文件。
+  - 两者共用 `Engine` 内的云端操作锁。已完成或已取消任务的副本释放后，任务记录随之删除（`store.forgetFile` / `forgetShare`）；尚无云端副本且无未确认外部操作的单个未完成文件或整份纯未转存分享也可直接按 `x` 经确认后删除（正在扫描时先安全停止扫描）；删除未完成或已取消文件前先经 `FileWorkspace.discardTemporary` 核对并删除未完成的临时文件。
 
 ### 会话与引擎
 

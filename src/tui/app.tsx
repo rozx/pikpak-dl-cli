@@ -12,10 +12,10 @@ import type { ReleasePreview } from "../runtime/engine";
 import { t } from "../i18n";
 import { LANGUAGE_SETTINGS } from "../i18n/language";
 
-// 释放确认框的说明（add-task-controls 决策 5、7）：只删记录、只有已完成、只有未完成、两者都有。
+// 释放确认框的说明（add-task-controls 决策 5、7）：只删记录（区分未完成与已完成/已取消）、只有已完成、只有未完成、两者都有。
 function releaseDetail(preview: Extract<ReleasePreview, { ok: true }>): string {
   const text = t().dialogs;
-  if (preview.copies === 0) return text.releaseRecordsOnly;
+  if (preview.copies === 0) return preview.unfinished ? text.removeUnfinishedRecords : text.releaseRecordsOnly;
   if (preview.unfinished === 0) return text.releaseFinished;
   if (preview.removed === 0) return text.releaseUnfinished;
   return text.releaseMixed;
@@ -79,15 +79,16 @@ export function TuiApp({ controller, theme = createTheme(), size: fixedSize, onA
     } else if (target.file.state === "completed") controller.note({ icon: "!", tone: "warning", text: t().dialogs.alreadyDone(target.name) });
     else setScreen({ kind: "confirm", action: "cancel", id: target.file.id, title: t().dialogs.cancelFile(target.name), back });
   };
-  // 手动释放云端副本（add-task-controls 决策 5）：没有合格副本时只说明原因，不打开确认框。
+  // 手动释放云端副本（add-task-controls 决策 5）：没有合格副本或可删记录时只说明原因，不打开确认框。
   const askRelease = (target: Row | undefined, back: Screen) => {
     if (!target) return;
     const id = target.kind === "share" ? target.share.id : target.file.id;
     const name = target.kind === "share" ? t().quote(target.share.title ?? target.share.id) : target.name, text = t().dialogs;
     const preview = controller.releasePreview(id);
     if (!preview.ok) { controller.note({ icon: "!", tone: "warning", text: t().labelled(name, explain(preview.reason).reason) }); return; }
-    // 没有文件的已取消分享只删除分享记录。
-    const title = preview.copies === 0 ? (target.kind === "share" ? target.counts.total === 0 ? text.removeShare(name) : text.removeShareRecords(name, preview.removed) : text.removeFileRecord(name))
+    // 没有文件的分享只删除分享记录；有文件且无副本时区分未完成与已完成/已取消。
+    const title = preview.copies === 0 ? (target.kind === "share" ? target.counts.total === 0 ? text.removeShare(name)
+      : preview.unfinished ? text.removeShareUnfinishedRecords(name, preview.removed) : text.removeShareRecords(name, preview.removed) : text.removeFileRecord(name))
       : target.kind === "share" ? text.releaseShare(name, preview.copies, formatBytes(preview.bytes)) : text.releaseFile(name, formatBytes(preview.bytes));
     setScreen({ kind: "confirm", action: "release", id, title, release: preview, back });
   };

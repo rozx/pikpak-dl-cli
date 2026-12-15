@@ -18,26 +18,22 @@ export class Restore {
     }) {}
   async checkSource(file: FileRecord, signal?: AbortSignal): Promise<void> {
     const account = this.drive.accountId;
-    let pending = this.store.operationFor(account, file.id, "restore");
+    const pending = this.store.operationFor(account, file.id, "restore");
     if (pending?.payload.sent || this.store.copyForFile(account, file.id)) return;
-    if (pending && pending.secretRef !== this.store.share(account, file.shareId).secretRef) {
-      this.store.updateOperation(account, pending.id, { status: "confirmed", payload: { outcome: "superseded_before_submit" } }); pending = null;
-    }
-    const operation = pending ?? this.store.operation(account, this.store.beginOperation(account, file.id, "restore", { sent: false }));
     const share = this.store.share(account, file.shareId);
-    try {
-      const access = await loadShareAccess(this.secrets, operation.secretRef, account, share.remoteId);
-      const init = signal ? { signal } : {};
-      const query = new URLSearchParams({ share_id: share.remoteId, pass_code: access.passCode });
-      const grant = requireShareAccess(await this.drive.api.request(account, `/drive/v1/share?${query}`, init));
-      const sourceQuery = new URLSearchParams({ share_id: share.remoteId, file_id: file.sourceId, pass_code_token: grant });
-      const response = await this.drive.api.request(account, `/drive/v1/share/file_info?${sourceQuery}`, init);
-      const source = object(response.file_info ?? response.file ?? response);
-      if (source.id !== file.sourceId || source.kind !== "drive#file" || integer(source.size) !== file.size
-        || typeof source.hash !== "string" || source.hash.toLowerCase() !== file.gcid) throw Error("source-version-changed");
-    } catch (error) {
-      this.store.updateOperation(account, operation.id, { status: "confirmed", payload: { outcome: "not_submitted" } }); throw error;
+    // 清理旧版本或异常遗留的未提交转存意图，来源核对本身只读，不再新建意图。
+    if (pending && pending.status === "intent" && pending.payload.sent === false) {
+      this.store.updateOperation(account, pending.id, { status: "confirmed", payload: { outcome: pending.secretRef !== share.secretRef ? "superseded_before_submit" : "not_submitted" } });
     }
+    const access = await loadShareAccess(this.secrets, share.secretRef, account, share.remoteId);
+    const init = signal ? { signal } : {};
+    const query = new URLSearchParams({ share_id: share.remoteId, pass_code: access.passCode });
+    const grant = requireShareAccess(await this.drive.api.request(account, `/drive/v1/share?${query}`, init));
+    const sourceQuery = new URLSearchParams({ share_id: share.remoteId, file_id: file.sourceId, pass_code_token: grant });
+    const response = await this.drive.api.request(account, `/drive/v1/share/file_info?${sourceQuery}`, init);
+    const source = object(response.file_info ?? response.file ?? response);
+    if (source.id !== file.sourceId || source.kind !== "drive#file" || integer(source.size) !== file.size
+      || typeof source.hash !== "string" || source.hash.toLowerCase() !== file.gcid) throw Error("source-version-changed");
   }
   async ensure(file: FileRecord, signal?: AbortSignal): Promise<CopyRecord> {
     const account = this.drive.accountId;
@@ -45,6 +41,9 @@ export class Restore {
     const existing = this.store.copyForFile(account, file.id); if (existing) return existing;
     const share = this.store.share(account, file.shareId);
     let operation = this.store.operationFor(account, file.id, "restore");
+    if (operation && !operation.payload.sent && operation.secretRef !== share.secretRef) {
+      this.store.updateOperation(account, operation.id, { status: "confirmed", payload: { outcome: "superseded_before_submit" } }); operation = null;
+    }
     if (!operation) operation = this.store.operation(account, this.store.beginOperation(account, file.id, "restore", { sent: false }));
     const interrupted = () => { if (signal?.aborted) throw signal.reason ?? Error("interrupted"); };
     if (!operation.payload.sent) {

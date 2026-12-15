@@ -165,8 +165,9 @@ test("手动释放：未完成文件改回就绪并保留断点；非本工具�
     const busy = f.add("busy", false, true); f.store.beginOperation("account", busy.file.id, "restore");
     expect(f.store.releaseTargets("account", busy.file.id)).toEqual({ targets: [], orphans: [], shares: [], reason: "copy_in_use" });
     const none = f.store.mergeFile(f.scan, { sourceId: "never-saved", size: 5n, gcid: "a".repeat(40), relativePath: "synthetic" });
-    expect(f.store.releaseTargets("account", none.id)).toEqual({ targets: [], orphans: [], shares: [], reason: "copy_absent" });
-    // 分享范围：只列出可释放的副本；不能释放的不影响其他副本。
+    // 尚未转存的单个未完成文件可以直接按 x 确认删除，但不进入全部释放或混合分享的释放范围。
+    expect(f.store.releaseTargets("account", none.id)).toEqual({ targets: [], orphans: [none.id], shares: [], unfinished: true, reason: null });
+    // 分享范围：只列出可释放的副本；不能释放的不影响其他副本，也不误删其中的未转存文件。
     expect(f.store.releaseTargets("account", f.share.id)).toEqual({ targets: [], orphans: [], shares: [], reason: "copy_in_use" });
     const other = f.add("other", true, true);
     expect(f.store.releaseTargets("account", f.share.id).targets.map(target => target.copy.id)).toEqual([other.copyId]);
@@ -194,6 +195,7 @@ test("删除任务记录：只删已完成且云端副本都已删除、没有�
     expect(f.store.forgettable("account", kept.file.id)).toBe(false); // 副本仍保留在云端
     f.store.copyState("account", pending.copyId, "deleted"); f.store.beginOperation("account", pending.file.id, "publish");
     expect(f.store.forgettable("account", pending.file.id)).toBe(false); // 有未核对的操作
+    expect(f.store.releaseTargets("account", pending.file.id)).toEqual({ targets: [], orphans: [], shares: [], reason: "needs_reconciliation" });
     expect(f.store.releaseTargets("account", f.share.id)).toMatchObject({ orphans: [released.file.id] });
     expect(f.store.forgetFile("account", kept.file.id)).toBe(false);
     expect(f.store.forgetFile("account", released.file.id)).toBe(true);
@@ -225,7 +227,7 @@ test("删除任务记录：已取消的文件可以释放后删除或直接删�
     expect(f.store.releaseTargets("account", running.file.id).targets[0]?.finished).toBe(false);
     expect(await f.manager.release(held.copyId, held.file.id)).toEqual({ outcome: "released" });
     expect(f.store.forgetFile("account", held.file.id)).toBe(true); expect(f.store.forgetFile("account", bare.id)).toBe(true);
-    // 扫描未完成、分享未取消时分享保留；取消后（没有文件、没有进行中的扫描）可以删除。
+    // 扫描未完成、分享未取消时分享保留；取消后（没有文件）可以删除。
     f.store.finishScan(f.scan, false, "scan_failed");
     expect(f.store.forgettable("account", running.file.id)).toBe(false);
     // 取消分享后其中未完成的文件也算已结束：释放副本后记录可以删除。
@@ -237,6 +239,38 @@ test("删除任务记录：已取消的文件可以释放后删除或直接删�
     expect(f.store.releaseTargets("account", f.share.id)).toMatchObject({ targets: [], orphans: [], shares: [f.share.id], reason: null });
     expect(f.store.releaseTargets("account", null).shares).toEqual([f.share.id]);
     expect(f.store.forgetShare("account", f.share.id)).toBe("reference"); expect(f.store.shareViews("account")).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test("未转存任务与遗留记录：未提交转存意图与活动扫描不阻断删除，已提交未核对操作提示 needs_reconciliation", async () => {
+  const f = await fixture();
+  try {
+    const unsent = f.store.mergeFile(f.scan, { sourceId: "unsent", size: 5n, gcid: "c".repeat(40), relativePath: "synthetic" });
+    const submitted = f.store.mergeFile(f.scan, { sourceId: "submitted", size: 5n, gcid: "d".repeat(40), relativePath: "synthetic" });
+    // 模拟旧版本遗留的未提交转存意图（sent: false）与已提交待核对转存（sent: true）。
+    f.store.beginOperation("account", unsent.id, "restore", { sent: false });
+    const sentOp = f.store.beginOperation("account", submitted.id, "restore", { sent: true });
+    f.store.submitted("account", sentOp, "task-sent");
+    // 单个未提交文件可直接删除；包含已提交操作的分享整体不能直接删除，返回 needs_reconciliation。
+    expect(f.store.releaseTargets("account", unsent.id)).toEqual({ targets: [], orphans: [unsent.id], shares: [], unfinished: true, reason: null });
+    expect(f.store.releaseTargets("account", submitted.id)).toEqual({ targets: [], orphans: [], shares: [], reason: "needs_reconciliation" });
+    expect(f.store.releaseTargets("account", f.share.id)).toEqual({ targets: [], orphans: [], shares: [], reason: "needs_reconciliation" });
+    // 全部释放不触碰未取消任务。
+    expect(f.store.releaseTargets("account", null)).toEqual({ targets: [], orphans: [], shares: [], reason: "copy_absent" });
+    // 取消后：未提交文件进入 orphans 且可删除，不会因 sent:false 意图或路径暂停阻塞；已提交文件仍需核对。
+    f.store.pause("account", "local_space", unsent.id);
+    f.store.cancel("account", f.share.id);
+    expect(f.store.forgettable("account", unsent.id)).toBe(true);
+    expect(f.store.forgettable("account", submitted.id)).toBe(false);
+    expect(f.store.releaseTargets("account", null)).toMatchObject({ targets: [], orphans: [unsent.id], shares: [], reason: null });
+    expect(f.store.forgetFile("account", unsent.id)).toBe(true);
+    expect(f.store.paused("account")).toBeNull();
+    // 即使扫描行仍为 active，已取消空分享也能通过 releaseTargets 与 forgetShare 删除。
+    f.store.updateOperation("account", sentOp, { status: "confirmed" });
+    expect(f.store.forgetFile("account", submitted.id)).toBe(true);
+    expect(f.store.releaseTargets("account", f.share.id)).toEqual({ targets: [], orphans: [], shares: [f.share.id], reason: null });
+    expect(f.store.forgetShare("account", f.share.id)).toBe("reference");
+    expect(f.store.shareViews("account")).toEqual([]);
   } finally { await f.close(); }
 });
 

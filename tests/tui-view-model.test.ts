@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { fileStates, type FileState } from "../src/state/model";
 import type { FileView, ShareView } from "../src/state/store";
-import { buildRows, describeEvent, explain, fileLocation, fileLook, knownReasons, pauseExplanation, scrollOffset, locationMark, selectable, shareCounts, shareLocation, type ListRow } from "../src/tui/view-model";
+import { buildRows, describeEvent, explain, fileLocation, fileLook, knownReasons, pauseExplanation, scrollOffset, locationMark, selectable, shareCounts, shareLocation, shareScanning, type ListRow } from "../src/tui/view-model";
 
 const summary = (status: string, total: number, completed: number) => ({ status, total, completed, cancelled: 0, failed: 0, waiting: 0, active: total - completed, reason: null });
 const share = (id: string, status: string, total: number, completed: number): ShareView =>
@@ -140,4 +140,13 @@ test("删除任务记录的事件描述", () => {
   expect(describeEvent({ type: "command", reason: "releaseAll", count: 3 }, names)?.text).toBe("正在释放已完成与已取消任务的 3 个云端副本");
   expect(describeEvent({ type: "command", reason: "releaseAll", count: 0, size: 2n }, names)?.text).toBe("正在删除 2 个已完成或已取消任务的记录");
   expect(describeEvent({ type: "command", reason: "releaseCopy", id: "f_1", count: 0, size: 1n }, names)?.text).toBe("正在删除 episode01.mkv 的任务记录");
+});
+
+test("shareScanning：已取消或已暂停的分享不视为扫描中", () => {
+  expect(shareScanning({ scanStatus: "pending", cancelled: false, paused: false })).toBe(true);
+  expect(shareScanning({ scanStatus: "active", cancelled: false, paused: false })).toBe(true);
+  expect(shareScanning({ scanStatus: "pending", cancelled: true, paused: false })).toBe(false);
+  expect(shareScanning({ scanStatus: "active", cancelled: true, paused: false })).toBe(false);
+  expect(shareScanning({ scanStatus: "active", cancelled: false, paused: true })).toBe(false);
+  expect(shareScanning({ scanStatus: "complete", cancelled: false, paused: false })).toBe(false);
 });

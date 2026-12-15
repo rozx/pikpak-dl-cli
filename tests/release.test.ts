@@ -62,7 +62,9 @@ test.if(nativeFiles)("暂停中的文件释放副本后改回就绪、保留断�
     await engine.settleReleases();
     expect(f.state.deleted).toEqual(["copy-1"]); expect(events.filter(event => event.type === "copy_released")).toEqual([{ type: "copy_released", id: file.id, bytes: BigInt(3 * MiB) }]);
     expect(f.store.file("account", file.id).state).toBe("ready"); expect(f.store.persistedBytes("account", file.id)).toBe(BigInt(1.5 * MiB));
-    expect(engine.releasable(file.id)).toEqual({ ok: false, reason: "copy_absent" });
+    // 云端已没有副本：再按单项 x 可确认直接删除该未完成任务，全部释放仍不涉及它。
+    expect(engine.releasable(file.id)).toEqual({ ok: true, copies: 0, bytes: 0n, unfinished: 1, removed: 1 });
+    expect(engine.releasable(null)).toEqual({ ok: false, reason: "copy_absent" });
 
     hold = false; ranges.length = 0; f.store.resumeTask("account", file.id);
     const signal = new AbortController().signal;
@@ -269,4 +271,87 @@ test.if(nativeFiles)("没有文件的已取消分享：可以直接删除分享�
     expect(events.filter(event => event.type === "share_removed")).toEqual([{ type: "share_removed", id: f.share.id }]);
     expect(f.store.shareViews("account")).toEqual([]); expect(await f.secrets.get(reference)).toBe(null);
   } finally { await f.close(); }
+});
+
+test.if(nativeFiles)("等待云端空间或超总容量的未转存文件：不残留未提交意图，取消后可删、也可直接按 x 删除", async () => {
+  const f = await engineFixture(localFiles(), 2);
+  // 空间已满，预先转存核对来源后放不下，进入 waiting_space。
+  f.state.usage = f.state.limit;
+  const { engine } = engineFor(f);
+  try {
+    const signal = new AbortController().signal;
+    const reference = f.store.share("account", f.share.id).secretRef;
+    await engine.scan(signal);
+    const [first, second] = f.store.fileViews("account", f.share.id);
+    expect(await engine.presave(signal)).toBe(false);
+    expect(f.store.file("account", first!.id).state).toBe("waiting_space");
+    // checkSource 不再遗留未提交意图。
+    expect(f.store.unresolved("account")).toEqual([]);
+    // 未取消时：全部释放不涉及它们，但可以直接选中单个文件或整个未转存分享删除。
+    expect(engine.releasable(null)).toEqual({ ok: false, reason: "copy_absent" });
+    expect(engine.releasable(first!.id)).toEqual({ ok: true, copies: 0, bytes: 0n, unfinished: 1, removed: 1 });
+    expect(engine.releasable(f.share.id)).toEqual({ ok: true, copies: 0, bytes: 0n, unfinished: 2, removed: 2 });
+    // 单独删除第一个未转存文件，第二个文件与分享保留。
+    engine.release(first!.id, signal); await engine.settleReleases();
+    expect(f.store.fileViews("account", f.share.id).map(file => file.id)).toEqual([second!.id]);
+    // 第二个文件超总容量并取消后，也可通过全部释放删除并回收分享与访问资料。
+    f.state.limit = 10n;
+    expect(await engine.step(signal)).toBe(true);
+    expect(f.store.file("account", second!.id).lastError).toBe("file_exceeds_cloud_capacity");
+    expect(f.store.unresolved("account")).toEqual([]);
+    f.store.cancel("account", second!.id);
+    expect(engine.releasable(null)).toEqual({ ok: true, copies: 0, bytes: 0n, unfinished: 0, removed: 1 });
+    engine.release(null, signal); await engine.settleReleases();
+    expect(f.store.shareViews("account")).toEqual([]); expect(await f.secrets.get(reference)).toBe(null);
+  } finally { await f.close(); }
+});
+
+test.if(nativeFiles)("直接删除未转存的分享与未完成文件：不需先取消；混合分享不误删排队文件；删除未完成文件一并清理临时文件", async () => {
+  const f = await engineFixture(localFiles(), 2); f.state.limit = 1000n;
+  const { engine, events } = engineFor(f);
+  try {
+    const signal = new AbortController().signal;
+    const reference = f.store.share("account", f.share.id).secretRef;
+    await engine.scan(signal);
+    // 整份分享尚未转存且未取消：直接删除整个分享及所有文件。
+    expect(engine.releasable(f.share.id)).toEqual({ ok: true, copies: 0, bytes: 0n, unfinished: 2, removed: 2 });
+    engine.release(f.share.id, signal); await engine.settleReleases();
+    expect(events.filter(event => event.type === "share_removed")).toEqual([{ type: "share_removed", id: f.share.id }]);
+    expect(f.store.shareViews("account")).toEqual([]); expect(await f.secrets.get(reference)).toBe(null);
+  } finally { await f.close(); }
+
+  // 混合分享：一个已完成（带云端副本），一个尚未转存。按分享释放只处理已完成副本，不误删未转存文件。
+  const mixed = await engineFixture(localFiles(), 2); mixed.state.limit = 1000n;
+  const m = engineFor(mixed);
+  try {
+    const signal = new AbortController().signal;
+    await m.engine.scan(signal);
+    const [first, second] = mixed.store.fileViews("account", mixed.share.id);
+    await m.engine.step(signal);
+    expect(mixed.store.file("account", first!.id).state).toBe("completed");
+    expect(mixed.store.copyForFile("account", second!.id)).toBeNull();
+    expect(m.engine.releasable(mixed.share.id)).toEqual({ ok: true, copies: 1, bytes: 40n, unfinished: 0, removed: 1 });
+    m.engine.release(mixed.share.id, signal); await m.engine.settleReleases();
+    expect(mixed.store.fileViews("account", mixed.share.id).map(file => file.id)).toEqual([second!.id]);
+    // 此时分享里只剩未转存文件，再对分享按 x 可直接删除整份分享。
+    expect(m.engine.releasable(mixed.share.id)).toEqual({ ok: true, copies: 0, bytes: 0n, unfinished: 1, removed: 1 });
+    m.engine.release(mixed.share.id, signal); await m.engine.settleReleases();
+    expect(mixed.store.shareViews("account")).toEqual([]);
+  } finally { await mixed.close(); }
+
+  // 暂停且副本已释放的未完成文件直接按 x 删除：连同未完成临时文件一并清理。
+  const partial = await engineFixture(localFiles(), 1, [3 * MiB]); partial.state.limit = 1000n * BigInt(MiB);
+  const p = engineFor(partial, { fetch: halfFetch(partial) });
+  try {
+    const signal = new AbortController().signal;
+    const [file] = await downloadHalf(p.engine, partial);
+    const temp = partial.store.delivery("account", file!.id)!.tempPath;
+    partial.store.pauseTask("account", file!.id);
+    p.engine.release(file!.id, signal); await p.engine.settleReleases();
+    expect(await Bun.file(temp).exists()).toBe(true);
+    expect(p.engine.releasable(file!.id)).toEqual({ ok: true, copies: 0, bytes: 0n, unfinished: 1, removed: 1 });
+    p.engine.release(file!.id, signal); await p.engine.settleReleases();
+    expect(await Bun.file(temp).exists()).toBe(false);
+    expect(partial.store.shareViews("account")).toEqual([]);
+  } finally { await p.engine.stopActive(); await partial.close(); }
 });
