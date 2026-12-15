@@ -137,7 +137,7 @@ The icon in front of a name shows where the file is now:
 | `r` | Retry the selected file or share |
 | `c` | Cancel (asks for confirmation). Local files, saved progress and cloud copies are kept; press `r` later to resume |
 | `p` / `P` | Pause or resume the selected item; pause all, or start all when something is paused. Paused state survives a restart |
-| `x` / `X` | Release the cloud copies of the selected item, or delete a cancelled task; release the cloud copies of all completed and cancelled tasks (both ask for confirmation) |
+| `x` / `X` | Release the cloud copies of the selected item, or delete a task with no cloud copy (including unsaved unfinished tasks); release the cloud copies of all completed and cancelled tasks (both ask for confirmation) |
 | `o` | Open the download folder |
 | `a` | Paste share text |
 | `l` | Expand or collapse the event area |
@@ -162,8 +162,9 @@ To free space right away, select a file or share and press `x`, or press `X` to 
 
 - When the copies of a completed task are released, its record is deleted too, and it disappears from the list.
 - Cancelled tasks work the same way: once their copies are released (or if none are left in the cloud), the record and the unfinished temporary file (`.pikpak-part`) are deleted. Press `x` to remove a cancelled task from the list.
-- When the copy of an unfinished file is released, its progress is kept. Resuming saves it from the share again, which fails if the share has expired.
-- Files being downloaded and copies not created by this tool are not released; the interface only explains why.
+- An unfinished file or whole share with no cloud copies yet (including a share still scanning or whose scan failed) can also be deleted directly with `x` after confirmation, without pressing `c` first. `X` (release all) still handles only completed and cancelled tasks.
+- When the cloud copy of an unfinished file is released, its progress is kept. Resuming saves it from the share again, which fails if the share has expired.
+- Files being downloaded, tasks with unconfirmed external operations, and copies not created by this tool are not released; the interface only explains why.
 
 <p align="center">
   <img src="docs/images/en/release.svg" alt="Confirmation before releasing cloud copies with x" width="820">

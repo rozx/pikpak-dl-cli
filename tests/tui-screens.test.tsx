@@ -439,7 +439,7 @@ test("x 在云盘中已没有副本的已完成任务上只删除记录；已完
   expect(frame()).toContain("已完成或已取消的删除任务记录"); expect(frame()).toContain("继续时从分享重新转存");
 });
 
-test("x 在没有文件的已取消分享上只删除分享记录", async () => {
+test("x 在没有文件的已取消分享上只删除分享记录；待扫描/扫描中取消的空分享不显示扫描中", async () => {
   const controller = new FakeController();
   controller.update({ shares: [share("s_9", "失效的分享", "cancelled", { cancelled: true, scanStatus: "failed" })], files: { s_9: [] } });
   const { frame, press } = mount(controller); await settle();
@@ -447,6 +447,25 @@ test("x 在没有文件的已取消分享上只删除分享记录", async () => 
   await press("x");
   expect(frame()).toContain("删除分享「失效的分享」的任务记录？"); expect(frame()).toContain("确认删除");
   await press("y"); expect(controller.commands.at(-1)).toEqual({ kind: "releaseCopy", id: "s_9" });
+
+  controller.update({ shares: [share("s_10", "刚添加的分享", "cancelled", { cancelled: true, scanStatus: "active" })], files: { s_10: [] } });
+  await settle();
+  expect(frame()).toContain("分享已取消"); expect(frame()).not.toContain("扫描中");
+});
+
+test("x 直接删除尚未转存的未完成文件与未完成分享：确认框明确说明不再下载", async () => {
+  const controller = new FakeController();
+  const { frame, press } = mount(controller); await settle();
+  controller.release = { ok: true, copies: 0, bytes: 0n, unfinished: 1, removed: 1 };
+  await press("x");
+  expect(frame()).toContain("删除任务记录"); expect(frame()).toContain("删除 episode01.mkv 的任务记录？");
+  expect(frame()).toContain("云盘中没有副本，将删除未完成任务记录与临时文件，不再下载。"); expect(frame()).toContain("确认删除");
+  await press("n");
+  controller.release = { ok: true, copies: 0, bytes: 0n, unfinished: 2, removed: 2 };
+  await press(keys.up, "x");
+  expect(frame()).toContain("删除「某某合集」中 2 个未完成任务的记录？");
+  expect(frame()).toContain("不再下载");
+  await press("y"); expect(controller.commands.at(-1)).toEqual({ kind: "releaseCopy", id: "s_1" });
 });
 
 test("位置图标在名称前，每行一个：▣ 只在本地、⧉ 两处都有、☁ 只在云端、留空都不在；名称上下对齐；记录删除后行消失，详情页回到主面板", async () => {

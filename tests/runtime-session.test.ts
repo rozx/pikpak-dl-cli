@@ -443,3 +443,64 @@ test("全部释放：命令以 null 范围交给引擎，事件报告副本数�
     expect(session.releasing()).toEqual([f.first.id]);
   } finally { await f.close(); }
 });
+
+test.if(nativeFiles)("扫描中被取消或直接删除的分享：活动扫描正常结束，分享与访问资料都能彻底删除", async () => {
+  const f = await engineFixture(localFiles(), 1);
+  let hold = true, entered = false;
+  const api = { request: async (account: string, path: string, init: RequestInit = {}, before?: () => void) => {
+    if (hold && path.includes("/share/detail")) {
+      entered = true;
+      await new Promise<void>((_, reject) => { init.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true }); });
+    }
+    return f.api.request(account, path, init, before);
+  } };
+  const engine = new Engine(f.store, f.secrets, new Drive(api, "account"), localFiles(), () => {}, f.fetch, async () => {});
+  const session = new RuntimeSession(f.store, "account", engine, new IntakeReceiver(f.store, f.secrets, "account", f.root), fakeClipboard().clipboard);
+  const abort = new AbortController(); const running = session.run(abort.signal);
+  try {
+    // 情况 1：扫描中途先取消再删除。
+    await until(() => entered);
+    const ref1 = f.store.share("account", f.share.id).secretRef;
+    expect((await session.command({ kind: "cancel", id: f.share.id })).ok).toBe(true);
+    expect(f.store.share("account", f.share.id).scanStatus).toBe("failed");
+    expect(session.releasable(f.share.id)).toEqual({ ok: true, copies: 0, bytes: 0n, unfinished: 0, removed: 1 });
+    expect((await session.command({ kind: "releaseCopy", id: f.share.id })).ok).toBe(true);
+    await until(() => f.store.shareViews("account").length === 0);
+    expect(await f.secrets.get(ref1)).toBeNull();
+
+    // 情况 2：扫描中途不取消，直接按 x 删除。
+    entered = false;
+    const added = await session.command({ kind: "submitText", text: "https://mypikpak.com/s/synthetic-direct" });
+    const shareId = added.ok ? added.ids[0]! : "";
+    await until(() => entered);
+    const ref2 = f.store.share("account", shareId).secretRef;
+    expect(session.releasable(shareId)).toEqual({ ok: true, copies: 0, bytes: 0n, unfinished: 1, removed: 1 });
+    expect((await session.command({ kind: "releaseCopy", id: shareId })).ok).toBe(true);
+    await until(() => f.store.shareViews("account").length === 0);
+    expect(await f.secrets.get(ref2)).toBeNull();
+  } finally { hold = false; abort.abort(); await running; await f.close(); }
+}, 20000);
+
+test.if(nativeFiles)("串行步骤在发出 saving 前被取消：立即中断步骤且不为已取消文件写入路径暂停，随后可直接删除", async () => {
+  const f = await engineFixture(localFiles(), 1);
+  let waiting = false;
+  const api = { request: async (account: string, path: string, init: RequestInit = {}, before?: () => void) => {
+    if (path.endsWith("/about")) {
+      waiting = true;
+      await new Promise<void>((_, reject) => { init.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true }); });
+    }
+    return f.api.request(account, path, init, before);
+  } };
+  const engine = new Engine(f.store, f.secrets, new Drive(api, "account"), localFiles(), () => {}, f.fetch, async () => {});
+  const session = new RuntimeSession(f.store, "account", engine, new IntakeReceiver(f.store, f.secrets, "account", f.root), fakeClipboard().clipboard);
+  const abort = new AbortController(); const running = session.run(abort.signal);
+  try {
+    await until(() => f.store.share("account", f.share.id).scanStatus === "complete" && waiting);
+    const file = f.store.files("account")[0]!;
+    expect((await session.command({ kind: "cancel", id: file.id })).ok).toBe(true);
+    expect(f.store.paused("account")).toBeNull();
+    expect(session.releasable(file.id)).toEqual({ ok: true, copies: 0, bytes: 0n, unfinished: 0, removed: 1 });
+    expect((await session.command({ kind: "releaseCopy", id: file.id })).ok).toBe(true);
+    await until(() => f.store.shareViews("account").length === 0);
+  } finally { abort.abort(); await running; await f.close(); }
+}, 20000);

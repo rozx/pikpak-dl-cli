@@ -43,12 +43,16 @@ const fileValue = (row: FileRow): FileRecord => ({ ...row, size: BigInt(row.size
 const timestamp = () => BigInt(Date.now());
 // 已完成，或文件本身或所属分享已取消（别名 f）。
 const finished = `(f.state='completed' OR f.cancelled=1 OR EXISTS(SELECT 1 FROM shares s WHERE s.id=f.share_id AND s.cancelled=1))`;
-// 可以删除记录的文件（别名 f）：已完成或已取消；引用的副本都已删除；它转存产生的副本没有被其他文件引用；没有未核对的操作；没有账号暂停指向它。
-const forgettable = `${finished}
-  AND NOT EXISTS(SELECT 1 FROM copy_references r JOIN copies c ON c.id=r.copy_id WHERE r.file_id=f.id AND c.state<>'deleted')
+// 正在进行或结果未知的外部操作（别名 o）：排除明确标记 sent:false、从未提交到服务端的转存意图（兼容旧库遗留）。
+const pendingOperation = `(o.status<>'confirmed' AND NOT (o.kind='restore' AND o.status='intent' AND json_extract(o.payload_json,'$.sent') IS 0))`;
+// 云盘中已没有本工具管理的副本、没有共享副本归属冲突、没有未确认外部操作，也没有非路径暂停指向它（别名 f）。
+// local_space / target_unavailable 暂停指向该文件时，删除记录会同步解除该暂停。
+const removableRecord = `NOT EXISTS(SELECT 1 FROM copy_references r JOIN copies c ON c.id=r.copy_id WHERE r.file_id=f.id AND c.state<>'deleted')
   AND NOT EXISTS(SELECT 1 FROM copies c JOIN operations o ON o.id=c.operation_id JOIN copy_references r ON r.copy_id=c.id WHERE o.file_id=f.id AND r.file_id<>f.id)
-  AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.file_id=f.id AND o.status<>'confirmed')
-  AND NOT EXISTS(SELECT 1 FROM pauses p WHERE p.file_id=f.id)`;
+  AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.file_id=f.id AND ${pendingOperation})
+  AND NOT EXISTS(SELECT 1 FROM pauses p WHERE p.file_id=f.id AND p.reason NOT IN ('local_space','target_unavailable'))`;
+// 可以随释放或全部释放删除记录的文件（别名 f）：已完成或已取消，且满足可删条件。
+const forgettable = `${finished} AND ${removableRecord}`;
 const identifier = (prefix: string) => `${prefix}_${randomUUID()}`;
 
 export class Store {
@@ -130,10 +134,11 @@ export class Store {
     this.share(accountId, shareId);
     this.run("UPDATE shares SET requested_revision=requested_revision+1,scan_status=CASE WHEN scan_status='active' THEN 'active' ELSE 'pending' END WHERE id=? AND cancelled=0", shareId);
   }
-  nextScan(accountId: string, now = Date.now()): Scan | null {
+  nextScan(accountId: string, now = Date.now(), excludeShares: string[] = []): Scan | null {
     const next = this.get<{ id: string }>(`SELECT s.id FROM shares s LEFT JOIN scans g ON g.share_id=s.id AND g.status='active'
-      WHERE s.account_id=? AND s.cancelled=0 AND s.paused=0 AND (s.requested_revision>s.attempted_revision OR
-      (g.id IS NOT NULL AND COALESCE(json_extract(g.cursor_json,'$.retryAt'),0)<=?)) ORDER BY s.created_at,s.id LIMIT 1`, accountId, now);
+      WHERE s.account_id=? AND s.cancelled=0 AND s.paused=0 AND s.id NOT IN (SELECT value FROM json_each(?))
+      AND (s.requested_revision>s.attempted_revision OR
+      (g.id IS NOT NULL AND COALESCE(json_extract(g.cursor_json,'$.retryAt'),0)<=?)) ORDER BY s.created_at,s.id LIMIT 1`, accountId, JSON.stringify(excludeShares), now);
     if (!next) return null;
     const share = this.share(accountId, next.id);
     const active = this.get<Scan>("SELECT id,share_id AS shareId,account_id AS accountId,revision,secret_ref AS secretRef FROM scans WHERE share_id=? AND status='active'", share.id);
@@ -146,25 +151,25 @@ export class Store {
     if (retries >= 3n) this.finishScan(scan, false, "scan_retry_exhausted");
     else this.run("UPDATE scans SET retries=retries+1,cursor_json=? WHERE id=?", JSON.stringify({ retryAt: now + 1000 * 2 ** Number(retries) }), scan.id);
   }
-  // exclude：已在下载池中的文件，不再重复调度。
-  nextFile(accountId: string, now = Date.now(), exclude: string[] = []): FileRecord | null {
+  // exclude：已在下载池中的文件，不再重复调度；excludeShares：正在停止或删除的分享。
+  nextFile(accountId: string, now = Date.now(), exclude: string[] = [], excludeShares: string[] = []): FileRecord | null {
     const row = this.get<{ id: string }>(`SELECT f.id FROM files f JOIN shares s ON s.id=f.share_id WHERE f.account_id=? AND f.cancelled=0 AND s.cancelled=0
       AND f.paused=0 AND s.paused=0
       AND f.state IN ('discovered','ready','saving','awaiting_remote','downloading','verifying','publishing','reconciling','retry_wait','waiting_space')
-      AND (f.retry_at IS NULL OR f.retry_at<=?) AND f.id NOT IN (SELECT value FROM json_each(?))
-      ORDER BY CASE WHEN f.state IN ('publishing','reconciling') THEN 0 ELSE 1 END,f.rowid LIMIT 1`, accountId, now, JSON.stringify(exclude));
+      AND (f.retry_at IS NULL OR f.retry_at<=?) AND f.id NOT IN (SELECT value FROM json_each(?)) AND s.id NOT IN (SELECT value FROM json_each(?))
+      ORDER BY CASE WHEN f.state IN ('publishing','reconciling') THEN 0 ELSE 1 END,f.rowid LIMIT 1`, accountId, now, JSON.stringify(exclude), JSON.stringify(excludeShares));
     return row ? this.file(accountId, row.id) : null;
   }
   // 预先转存（presave-on-intake 决策 1）：队列顺序中第一个尚无云端副本、也没有已发出转存的文件。
   // 等待云端空间的文件不看重试时间（空间由预先转存自己判断）；稍后重试的文件等到重试时间。
-  nextPresave(accountId: string, now = Date.now(), exclude: string[] = []): FileRecord | null {
+  nextPresave(accountId: string, now = Date.now(), exclude: string[] = [], excludeShares: string[] = []): FileRecord | null {
     const row = this.get<{ id: string }>(`SELECT f.id FROM files f JOIN shares s ON s.id=f.share_id WHERE f.account_id=? AND f.cancelled=0 AND s.cancelled=0
       AND f.paused=0 AND s.paused=0 AND f.state IN ('discovered','ready','retry_wait','waiting_space')
       AND (f.state<>'retry_wait' OR f.retry_at IS NULL OR f.retry_at<=?)
       AND NOT EXISTS(SELECT 1 FROM copy_references r JOIN copies c ON c.id=r.copy_id WHERE r.file_id=f.id AND c.state='retained')
       AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.file_id=f.id AND o.kind='restore' AND o.status<>'confirmed' AND json_extract(o.payload_json,'$.sent')=1)
-      AND f.id NOT IN (SELECT value FROM json_each(?))
-      ORDER BY f.rowid LIMIT 1`, accountId, now, JSON.stringify(exclude));
+      AND f.id NOT IN (SELECT value FROM json_each(?)) AND s.id NOT IN (SELECT value FROM json_each(?))
+      ORDER BY f.rowid LIMIT 1`, accountId, now, JSON.stringify(exclude), JSON.stringify(excludeShares));
     return row ? this.file(accountId, row.id) : null;
   }
   // 预先转存开始处理一个文件（fix-presave-review-findings 决策 1、3）：与串行步骤一样先改为 ready，之后的失败按同一分类处理；
@@ -281,6 +286,16 @@ export class Store {
       this.run("UPDATE scans SET status=? WHERE id=?", complete ? "complete" : "failed", scan.id);
       this.run("UPDATE shares SET scan_status=CASE WHEN requested_revision>? THEN 'pending' ELSE ? END,last_error=CASE WHEN requested_revision>? THEN NULL ELSE ? END WHERE id=?",
         scan.revision, complete ? "complete" : "failed", scan.revision, reason, scan.shareId);
+    });
+  }
+  // 结束分享的活动扫描（取消或删除分享并停止扫描后调用）：避免遗留 status='active' 阻塞删除。
+  finishActiveScan(accountId: string, shareId: string): void {
+    this.transaction(() => {
+      this.share(accountId, shareId);
+      const active = this.get<{ id: string; revision: bigint }>("SELECT id,revision FROM scans WHERE share_id=? AND account_id=? AND status='active'", shareId, accountId);
+      if (!active) return;
+      this.run("UPDATE scans SET status='failed' WHERE id=?", active.id);
+      this.run("UPDATE shares SET scan_status=CASE WHEN requested_revision>? THEN 'pending' ELSE 'failed' END WHERE id=? AND scan_status='active'", active.revision, shareId);
     });
   }
   private activeScan(scan: Scan): void {
@@ -424,12 +439,13 @@ export class Store {
     return !!this.get(`SELECT c.id FROM copies c WHERE c.id=? AND c.account_id=? AND c.ownership='created' AND c.evidence_json IS NOT NULL
       AND c.state='retained' AND EXISTS(SELECT 1 FROM copy_references WHERE copy_id=c.id)
       AND NOT EXISTS(SELECT 1 FROM copy_references r JOIN files f ON f.id=r.file_id WHERE r.copy_id=c.id AND (f.state='publishing'
-        OR EXISTS(SELECT 1 FROM operations o WHERE o.file_id=f.id AND o.status<>'confirmed' AND o.kind<>'delete')))`, copyId, accountId);
+        OR EXISTS(SELECT 1 FROM operations o WHERE o.file_id=f.id AND ${pendingOperation} AND o.kind<>'delete')))`, copyId, accountId);
   }
-  // 文件或分享中保留着的副本，云端已没有副本、可以直接删除记录的已完成或已取消文件（orphans），
-  // 以及没有文件记录、可以直接删除的已取消分享（shares）；都没有时给出原因（正在使用优先于非本工具创建，最后是没有副本）。
-  // id 为 null 时范围是整个账号（全部释放）。
-  releaseTargets(accountId: string, id: string | null): { targets: ReleaseTarget[]; orphans: string[]; shares: string[]; reason: string | null } {
+  // 文件或分享中保留着的副本，云端已没有副本、可以直接删除记录的文件（orphans），
+  // 以及没有文件记录、可以直接删除的分享（shares）；都没有时给出原因。
+  // id 为 null 时范围是整个账号（全部释放），只含已完成或已取消的任务；
+  // id 为具体文件或分享且没有可释放副本与已完成/已取消可删记录时，也支持直接删除尚未转存的未完成文件或整份未转存分享（unfinished: true）。
+  releaseTargets(accountId: string, id: string | null): { targets: ReleaseTarget[]; orphans: string[]; shares: string[]; unfinished?: boolean; reason: string | null } {
     const shareScope = id?.startsWith("s_") ?? false;
     if (id !== null) { if (shareScope) this.share(accountId, id); else this.file(accountId, id); }
     const scope = id === null ? "1=1" : shareScope ? "f.share_id=?" : "f.id=?", bindings = id === null ? [] : [id];
@@ -445,19 +461,48 @@ export class Store {
     }
     const orphans = this.all<{ id: string }>(`SELECT f.id FROM files f WHERE f.account_id=? AND ${scope}
       AND ${forgettable} ORDER BY f.rowid`, accountId, ...bindings).map(row => row.id);
+    // 已取消且无文件的分享即使存在遗留的 active 扫描行（旧库或中断后取消）也允许删除；是否仍在内存中扫描由引擎复核。
     const shares = id !== null && !shareScope ? [] : this.all<{ id: string }>(`SELECT s.id FROM shares s WHERE s.account_id=? AND ${id === null ? "1=1" : "s.id=?"}
-      AND s.cancelled=1 AND NOT EXISTS(SELECT 1 FROM files WHERE share_id=s.id) AND NOT EXISTS(SELECT 1 FROM scans WHERE share_id=s.id AND status='active')
+      AND s.cancelled=1 AND NOT EXISTS(SELECT 1 FROM files WHERE share_id=s.id)
       ORDER BY s.rowid`, accountId, ...bindings).map(row => row.id);
-    return { targets, orphans, shares, reason: targets.length || orphans.length || shares.length ? null : busy ? "copy_in_use" : notOwned ? "copy_not_owned" : "copy_absent" };
+    if (targets.length || orphans.length || shares.length) return { targets, orphans, shares, reason: null };
+    if (busy) return { targets, orphans, shares, reason: "copy_in_use" };
+    if (notOwned) return { targets, orphans, shares, reason: "copy_not_owned" };
+    if (id !== null) {
+      if (!shareScope) {
+        if (this.removable(accountId, id)) return { targets, orphans: [id], shares, unfinished: true, reason: null };
+      } else {
+        const allFiles = this.all<{ id: string }>("SELECT id FROM files WHERE account_id=? AND share_id=? ORDER BY rowid", accountId, id).map(row => row.id);
+        if (!allFiles.length) return { targets, orphans, shares: [id], unfinished: true, reason: null };
+        const removableFiles = this.all<{ id: string }>(`SELECT f.id FROM files f WHERE f.account_id=? AND f.share_id=? AND ${removableRecord} ORDER BY f.rowid`, accountId, id).map(row => row.id);
+        if (removableFiles.length === allFiles.length) return { targets, orphans: removableFiles, shares, unfinished: true, reason: null };
+      }
+      if (this.get(`SELECT o.id FROM operations o JOIN files f ON f.id=o.file_id WHERE f.account_id=? AND ${scope} AND ${pendingOperation} LIMIT 1`, accountId, ...bindings)) {
+        return { targets, orphans, shares, reason: "needs_reconciliation" };
+      }
+      if (this.get(`SELECT c.id FROM copies c JOIN copy_references r ON r.copy_id=c.id JOIN files f ON f.id=r.file_id WHERE f.account_id=? AND ${scope} AND c.state='deleting' LIMIT 1`, accountId, ...bindings)) {
+        return { targets, orphans, shares, reason: "copy_in_use" };
+      }
+      if (this.get(`SELECT c.id FROM copies c JOIN copy_references r ON r.copy_id=c.id JOIN files f ON f.id=r.file_id WHERE f.account_id=? AND ${scope} AND c.state='protected' LIMIT 1`, accountId, ...bindings)) {
+        return { targets, orphans, shares, reason: "copy_changed" };
+      }
+    }
+    return { targets, orphans, shares, reason: "copy_absent" };
   }
   // 释放后删除任务记录（add-task-controls 决策 7）：已完成或已取消、云端已没有本工具管理的副本、没有未核对操作的文件。
-  // 本地文件不动；已取消文件的临时文件由调用者先删除。
+  // 本地文件不动；未完成或已取消文件的临时文件由调用者先删除。
   forgettable(accountId: string, fileId: string): boolean {
     return !!this.get(`SELECT f.id FROM files f WHERE f.id=? AND f.account_id=? AND ${forgettable}`, fileId, accountId);
   }
-  forgetFile(accountId: string, fileId: string): boolean {
+  // 云端没有本工具管理的副本、也没有未核对操作的文件（包含未取消的未完成文件，供单项 x 直接删除）。
+  removable(accountId: string, fileId: string): boolean {
+    return !!this.get(`SELECT f.id FROM files f WHERE f.id=? AND f.account_id=? AND ${removableRecord}`, fileId, accountId);
+  }
+  forgetFile(accountId: string, fileId: string, options: { unfinished?: boolean } = {}): boolean {
     return this.transaction(() => {
-      if (!this.forgettable(accountId, fileId)) return false;
+      if (!(options.unfinished ? this.removable(accountId, fileId) : this.forgettable(accountId, fileId))) return false;
+      // 若路径暂停指向该文件，删除记录时同步解除暂停，避免外键冲突或阻塞后续任务。
+      this.run("DELETE FROM pauses WHERE account_id=? AND file_id=? AND reason IN ('local_space','target_unavailable')", accountId, fileId);
       const created = "SELECT c.id FROM copies c JOIN operations o ON o.id=c.operation_id WHERE o.file_id=?";
       this.run(`DELETE FROM copy_references WHERE file_id=? OR copy_id IN (${created})`, fileId, fileId);
       this.run(`DELETE FROM copies WHERE id IN (${created})`, fileId);
@@ -466,16 +511,18 @@ export class Store {
       return true;
     });
   }
-  // 分享的文件记录都已删除、没有进行中的扫描，且分享已取消或扫描已完整完成且没有待执行的重新扫描时，分享记录也删除。
-  shareForgettable(accountId: string, shareId: string): boolean {
+  // 分享的文件记录都已删除时：已取消分享、明确删除未完成分享（force），或扫描已完整完成且没有进行中扫描与待执行重扫的分享可以删除。
+  shareForgettable(accountId: string, shareId: string, options: { force?: boolean } = {}): boolean {
     const share = this.share(accountId, shareId);
-    return (share.cancelled || share.scanStatus === "complete" && share.requestedRevision === share.attemptedRevision)
-      && !this.get("SELECT id FROM files WHERE share_id=? LIMIT 1", shareId) && !this.get("SELECT id FROM scans WHERE share_id=? AND status='active'", shareId);
+    if (this.get("SELECT id FROM files WHERE share_id=? LIMIT 1", shareId)) return false;
+    if (share.cancelled || options.force) return true;
+    return share.scanStatus === "complete" && share.requestedRevision === share.attemptedRevision
+      && !this.get("SELECT id FROM scans WHERE share_id=? AND status='active'", shareId);
   }
   // 返回分享的访问资料引用，由调用者在不再被引用时回收；不满足条件时返回 null。
-  forgetShare(accountId: string, shareId: string): string | null {
+  forgetShare(accountId: string, shareId: string, options: { force?: boolean } = {}): string | null {
     return this.transaction(() => {
-      if (!this.shareForgettable(accountId, shareId)) return null;
+      if (!this.shareForgettable(accountId, shareId, options)) return null;
       const secretRef = this.share(accountId, shareId).secretRef, scans = "SELECT id FROM scans WHERE share_id=?";
       for (const table of ["scan_directories", "scan_pages", "scan_issues", "scan_files"]) this.run(`DELETE FROM ${table} WHERE scan_id IN (${scans})`, shareId);
       for (const table of ["scans", "directories", "name_reservations"]) this.run(`DELETE FROM ${table} WHERE share_id=?`, shareId);
@@ -648,7 +695,7 @@ export class Store {
       const files = shareScope ? this.files(accountId, id) : [this.file(accountId, id)];
       for (const file of files) {
         if (file.state === "completed") continue;
-        const unknown = this.get("SELECT id FROM operations WHERE file_id=? AND status<>'confirmed'", file.id);
+        const unknown = this.get(`SELECT o.id FROM operations o WHERE o.file_id=? AND ${pendingOperation}`, file.id);
         const next = unknown || ["saving", "publishing", "reconciling"].includes(file.state) ? "reconciling"
           : file.cancelled || ["failed", "needs_attention", "waiting_space", "retry_wait"].includes(file.state) ? "ready" : file.state;
         this.run("UPDATE files SET cancelled=0,state=?,retries=0,retry_at=NULL,last_error=NULL WHERE id=?", next, file.id);
@@ -719,6 +766,6 @@ export class Store {
     return true;
   }
   secretReferenced(reference: string): boolean {
-    return !!this.get("SELECT id FROM shares WHERE secret_ref=? UNION ALL SELECT id FROM scans WHERE secret_ref=? AND status='active' UNION ALL SELECT id FROM operations WHERE secret_ref=? AND status<>'confirmed' LIMIT 1", reference, reference, reference);
+    return !!this.get(`SELECT id FROM shares WHERE secret_ref=? UNION ALL SELECT id FROM scans WHERE secret_ref=? AND status='active' UNION ALL SELECT o.id FROM operations o WHERE o.secret_ref=? AND ${pendingOperation} LIMIT 1`, reference, reference, reference);
   }
 }

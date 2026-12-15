@@ -131,7 +131,7 @@ export async function runCli(args: string[]): Promise<void> {
           console.log(t().cli.savedOutput(moved));
         } else {
           const account = activeAccount(store);
-          if (command === "cancel") { store.cancel(account, args[1]!); store.recheckCancelledPause(account); console.log(t().cli.cancelled); }
+          if (command === "cancel") { store.cancel(account, args[1]!); if (args[1]!.startsWith("s_")) store.finishActiveScan(account, args[1]!); store.recheckCancelledPause(account); console.log(t().cli.cancelled); }
           else { store.retry(account, args[1]!); console.log(t().cli.retried); }
         }
       } finally { store.close(); }

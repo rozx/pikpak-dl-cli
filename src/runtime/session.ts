@@ -22,7 +22,7 @@ export type CommandResult = { ok: true; ids: string[]; issues: string[] } | { ok
 // stopActive / isPooled 对应下载池（add-concurrent-file-downloads）；只有串行执行器的测试替身可以不提供。
 // scan 对应独立的扫描循环（scan-shares-on-intake）；不提供时会话不扫描。presave 对应预先转存循环（presave-on-intake）；不提供时只在下载前转存。
 export type SessionEngine = Pick<Engine, "step" | "resumeLocalPause" | "resumeTrafficPause" | "reconcile" | "blockPersistence" | "subscribe">
-  & Partial<Pick<Engine, "scan" | "presave" | "stopActive" | "isPooled" | "releasable" | "release" | "settleReleases" | "releasingFiles">>;
+  & Partial<Pick<Engine, "scan" | "presave" | "stopActive" | "isPooled" | "isStepping" | "releasable" | "release" | "settleReleases" | "releasingFiles" | "releasingShareIds" | "beginShareRemoval" | "endShareRemoval">>;
 type Pending = { command: SessionCommand; resolve: (result: CommandResult) => void };
 // 扫描循环当前的扫描：shareId 由 scanning 事件填入。
 type CurrentScan = { shareId: string | null; controller: AbortController; done: Promise<boolean> };
@@ -78,7 +78,7 @@ export class RuntimeSession {
   // 需要先停下当前串行步骤的命令；下载池中的目标由 apply 中的 stopActive 停下，正在扫描的分享由 stopScan 停下，不必中断步骤。
   private interrupts(command: SessionCommand): boolean {
     if (command.kind === "pauseQueue") return true;
-    return (command.kind === "cancel" || command.kind === "pauseTask") && (command.id === this.active.fileId || command.id === this.active.shareId);
+    return (command.kind === "cancel" || command.kind === "pauseTask") && (command.id === this.active.fileId || command.id === this.active.shareId || !!this.engine.isStepping?.(command.id));
   }
 
   async run(signal: AbortSignal): Promise<void> {
@@ -187,9 +187,10 @@ export class RuntimeSession {
         this.store.retry(account, command.id);
       }
       else if (command.kind === "cancel") {
-        // 先写取消标记，调度不再选这些文件；再停下下载池中的目标（或该分享的文件）与正在扫描的该分享，其他在途文件继续。
+        // 先写取消标记，调度不再选这些文件；再停下下载池中的目标（或该分享的文件）与正在扫描的该分享，最后结束其活动扫描，其他在途文件继续。
         this.store.cancel(account, command.id); this.store.recheckCancelledPause(account);
         await this.engine.stopActive?.(target => target.fileId === command.id || target.shareId === command.id); await this.stopScan(command.id);
+        if (command.id.startsWith("s_")) this.store.finishActiveScan(account, command.id);
       } else if (command.kind === "pauseQueue") { this.store.setConfig("queue_paused", "1"); await this.engine.stopActive?.(); }
       else if (command.kind === "pauseTask") {
         // 与取消相同：先写暂停标记，再停下下载池中的目标与正在扫描的分享。
@@ -203,8 +204,20 @@ export class RuntimeSession {
         this.store.setConfig("output_root", root); this.receiver.setOutputRoot(root);
         result = { ok: true, ids: this.store.moveUnstartedShares(account, root), issues: [] }; count = result.ids.length;
       } else if (command.kind === "releaseCopy" || command.kind === "releaseAll") {
-        // 立即返回：删除与核对在后台进行，结果由引擎事件报告；会话停止时随运行信号中断。全部释放只处理已完成的任务。
-        const started = this.engine.release?.(command.kind === "releaseAll" ? null : command.id, this.running ?? new AbortController().signal) ?? { ok: false, reason: "copy_absent" };
+        // 若直接删除正在扫描的无副本分享，先锁住该分享并安全停下扫描，再交给引擎删除记录。
+        let stopping: string | null = null;
+        if (command.kind === "releaseCopy" && command.id.startsWith("s_") && this.scanning?.shareId === command.id && this.engine.beginShareRemoval?.(command.id)) {
+          stopping = command.id;
+          try { await this.stopScan(stopping); }
+          catch (error) { this.engine.endShareRemoval?.(stopping); throw error; }
+        }
+        let started: ReleasePreview;
+        try {
+          // 立即返回：删除与核对在后台进行，结果由引擎事件报告；会话停止时随运行信号中断。全部释放只处理已完成与已取消的任务。
+          started = this.engine.release?.(command.kind === "releaseAll" ? null : command.id, this.running ?? new AbortController().signal) ?? { ok: false, reason: "copy_absent" };
+        } finally {
+          if (stopping) this.engine.endShareRemoval?.(stopping);
+        }
         if (!started.ok) { this.emit({ type: "command_failed", reason: started.reason, ...id }); return started; }
         count = started.copies; if (!started.copies) records = started.removed;
       } else if (command.kind === "setDownloadConnections") saveConnections(this.store, command.count);
@@ -234,11 +247,15 @@ export class RuntimeSession {
     }
   }
 
-  // 目标文件，或目标分享中的任一文件，正在手动释放或删除。
+  // 目标文件，或目标分享（或其任一文件），正在手动释放或删除。
   private releasingTarget(id: string): boolean {
+    const releasingShares = new Set(this.engine.releasingShareIds?.() ?? []);
+    if (id.startsWith("s_") && releasingShares.has(id)) return true;
     const releasing = new Set(this.engine.releasingFiles?.() ?? []);
-    if (!releasing.size) return false;
-    return id.startsWith("s_") ? this.store.fileViews(this.accountId, id).some(file => releasing.has(file.id)) : releasing.has(id);
+    if (!releasing.size && !releasingShares.size) return false;
+    if (id.startsWith("s_")) return this.store.fileViews(this.accountId, id).some(file => releasing.has(file.id));
+    if (releasing.has(id)) return true;
+    try { return releasingShares.has(this.store.file(this.accountId, id).shareId); } catch { return false; }
   }
   private watching(): boolean { return this.store.config("clipboard_watch") !== "0"; }
   private startIntake(): void {

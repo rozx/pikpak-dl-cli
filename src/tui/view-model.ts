@@ -37,8 +37,9 @@ export function explain(reason: string | null): Explanation {
 }
 export const pauseExplanation = (pause: Pause): Explanation => t().pauses[pause.reason];
 
-// 分享扫描的状态（fix-share-pass-code-waiting 决策 3、4）：只有待扫描与扫描中算扫描中；扫描失败且原因是提取码时可以按 Enter 补填。
-export const shareScanning = (share: Pick<ShareView, "scanStatus">) => share.scanStatus === "pending" || share.scanStatus === "active";
+// 分享扫描的状态（fix-share-pass-code-waiting 决策 3、4）：已取消或暂停的分享不算扫描中；扫描失败且原因是提取码时可以按 Enter 补填。
+export const shareScanning = (share: Pick<ShareView, "scanStatus" | "cancelled" | "paused">) =>
+  !share.cancelled && !share.paused && (share.scanStatus === "pending" || share.scanStatus === "active");
 const passCodeReasons: readonly string[] = ["pass_code_missing", "pass_code_wrong", "access_required"];
 export const needsPassCode = (share: Pick<ShareView, "scanStatus" | "lastError" | "cancelled">) =>
   !share.cancelled && share.scanStatus === "failed" && passCodeReasons.includes(share.lastError ?? "");
